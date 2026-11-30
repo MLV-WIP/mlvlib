@@ -13,9 +13,10 @@
 >    performs a `seq_cst` atomic increment on every `unlock()`. Disjoint
 >    cache-line-aligned locks (`alignas(64)`) all collided on slot 0, capping
 >    scaling at ~30 ns/op across 4–8 cores. Switching to `std::atomic<uint32_t>`
->    uses direct 32-bit futex (`WaitOnAddress` on Windows, `ulock` on macOS),
->    and tracking `kContended` lets uncontended `unlock()` (`exchange(0)`) skip
->    `notify_one()` entirely (16.5× speedup on 8T disjoint locks: 29.8 → 1.8 ns).
+>    matches native 32-bit futex / `WaitOnAddress` / `ulock` width (direct
+>    32-bit futex on Linux `libstdc++`), and tracking `kContended` lets
+>    uncontended `unlock()` (`exchange(0)`) skip `notify_one()` entirely
+>    (16.5× speedup on Linux 8T disjoint locks: 29.8 → 1.8 ns).
 > 2. **Timer-slack stalls in `sleep_for(ns)`:** `std::this_thread::sleep_for(1..16ns)`
 >    invoked Linux `nanosleep` (~50 µs timer slack) under real contention.
 >    `lock_contended()` now runs 3 phases: exponentially backed-off
@@ -24,6 +25,33 @@
 >    `while (state_.exchange(kContended, acquire) != kUnlocked) state_.wait(kContended, relaxed);`
 >    loop (zero lost wakeups). `try_lock()` executes a direct `0 -> 1` CAS
 >    (preserving `kContended`), and `sizeof(SpinLock) == 4` in release builds.
+>
+> **Update (2026-11-30 — macOS / Apple Silicon M3 Max Verification):**
+> Benchmarked on Apple M3 Max (12P+4E, 128-byte cache lines, macOS 27.2.1,
+> Apple Clang 21 `libc++`, `-std=c++26 -O3 -DNDEBUG`):
+> - **Apple `libc++` nuance:** Apple's macOS `libc++` currently builds with
+>   `_LIBCPP_AVAILABILITY_HAS_NEW_SYNC == 0` (`__cxx_contention_t` = `int64_t`),
+>   so both 1-byte `atomic_flag` and 4-byte `atomic<uint32_t>` dispatch
+>   `wait()`/`notify_one()` through a 256-entry global contention table. The
+>   old `atomic_flag` design called `notify_one()` on every `unlock()`,
+>   triggering table cache-line contention — and a kernel `__ulock_wake`
+>   syscall on *every uncontended unlock* (`~280 ns` ST, `>1,000 ns/op` at 16T)
+>   whenever an unrelated `std::atomic::wait()`/`std::barrier` in the process
+>   shared a bucket. Skipping `notify_one()` unless `kContended` eliminates
+>   this completely (`1.87 ns/op` ST / `1.83 ns` MT-proc: 2.22× faster than
+>   old `SpinLock`, 2.66× faster than `std::mutex` [`4.97 ns`, 64 B, no ST
+>   elision on macOS], matching `os_unfair_lock` [`1.95 ns`, 4 B]).
+> - **ARM64 tuning verified:** Keeping `yield` in `cpu_pause()` beats `isb`
+>   across 8T–32T contended short/medium CS and sharded `try_lock()` hopping;
+>   Phase 2 `std::this_thread::yield()` prevents 85×–620× starvation at 32T
+>   (bounding `max/min` to 3.7×–4.4×); 4-byte `uint32_t` is retained over
+>   8-byte `int64_t` direct `ulock` (narrow 4T–12T single-lock gain not worth
+>   doubling lock size).
+> - **128-byte cache lines:** Sharded callers on Apple Silicon should pad
+>   per-shard `SpinLock` structs to `alignas(128)` (not `64`): `alignas(128)`
+>   gives `0.25–0.22 ns/op` on 8T–16T disjoint MT (2.25×–4.09× faster than
+>   `alignas(64)`) and `1.58–1.40 ns/op` on 16T–32T 8-shard `try_lock()`
+>   hopping (2.17×–2.59× faster than `alignas(64)`).
 >
 > The current state machine, Ulrich Drepper ("Futexes Are Tricky", 2005,
 > Algorithm 3) protocol proof, and invariants are documented in

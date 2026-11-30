@@ -66,7 +66,11 @@ benchmarking on Linux with GCC 14 `libstdc++` uncovered two severe bottlenecks:
 Using `std::atomic<std::uint32_t>` matches the native wait word width on Linux
 (`futex`), macOS (`ulock` / `os_sync_wait_on_address`), FreeBSD (`_umtx_op`),
 and Windows (`WaitOnAddress`), allowing direct per-address waits without proxy
-table hashing.
+table hashing on platforms whose C++ standard library enables 32-bit native
+sync. Even where the standard library still uses a global contention table for
+32-bit `wait()`/`notify_one()` (notably Apple `libc++` on macOS, see
+[Platform notes](#platform-notes-linux-x86-64-vs-macos-apple-silicon) below),
+tracking `kContended` lets uncontended `unlock()` skip `notify_one()` entirely.
 
 ### Protocol: Ulrich Drepper's "Futexes Are Tricky" (Algorithm 3)
 
@@ -159,6 +163,62 @@ execute `exchange(2)` before returning from `lock()`.
   catch unlock-without-hold and unlock-by-non-owner via `assert`, and expose
   `debug_is_locked()` / `debug_is_owned_by_current_thread()`. Release builds
   omit `owner_` (`sizeof(SpinLock) == 4`).
+
+### Platform notes (Linux x86-64 vs macOS Apple Silicon)
+
+Verified on both Linux x86-64 (Clang 20, GCC 14 `libstdc++`) and macOS ARM64
+(Apple M3 Max, 12P+4E cores, `hw.cachelinesize = 128`, macOS 27.2.1, Apple
+Clang 21 `libc++`, `-std=c++26 -O3 -DNDEBUG`). The same portable 4-byte 3-state
+implementation performs well on both platforms without platform-specific
+divergence:
+
+- **Apple `libc++` contention table (`_LIBCPP_AVAILABILITY_HAS_NEW_SYNC == 0`):**
+  In Apple's macOS `libc++` ABI, `__cxx_contention_t` is 64-bit (`int64_t`), so
+  both 1-byte `std::atomic_flag` and 4-byte `std::atomic<std::uint32_t>`
+  dispatch `wait()`/`notify_one()` through `libc++`'s 256-entry global
+  contention table (`__cxx_atomic_notify_one` / `__libcpp_atomic_wait`, with
+  ~4 µs of userspace polling before kernel `ulock_wait`), whereas
+  `std::atomic<std::int64_t>` uses direct 64-bit `ulock`.
+  - **Why the 3-state redesign still wins decisively on macOS:** The old
+    `atomic_flag` lock called `notify_one()` unconditionally on every
+    `unlock()`, paying dylib + global-table cache-line traffic on 100% of
+    uncontended unlocks — and if *any* unrelated thread in the process was
+    parked on `std::atomic::wait()` (e.g., `std::barrier`), colliding locks
+    triggered a kernel `__ulock_wake` syscall on every uncontended `unlock()`
+    (`~280 ns` ST, `>1,000 ns/op` at 16T). Skipping `notify_one()` when
+    `prev != kContended` eliminates both pathologies completely (`1.87 ns/op`
+    uncontended ST / `1.83 ns` MT-proc on M3 Max: 2.22× faster than the old
+    design, 2.66× faster than `std::mutex` [`4.97 ns`, 64 B, no single-thread
+    elision on macOS], and at parity with `os_unfair_lock` [`1.95 ns`, 4 B]).
+  - **Why `state_` stays 4 bytes (`uint32_t`) instead of 8 bytes (`int64_t`):**
+    Testing an 8-byte `int64_t` variant on M3 Max only improved 4T–12T
+    single-lock short critical sections (where two 6-core P-clusters contend on
+    one word), tied on uncontended, 16T–32T short CS, medium CS, and sharded
+    `try_lock()` hopping, slightly worsened 16T–32T fairness, and doubled
+    `sizeof(SpinLock)` to 8 bytes. Keeping 4 bytes preserves native word-width
+    parity with Linux `futex`, Windows `WaitOnAddress`, and Darwin
+    `os_unfair_lock`, and automatically gains direct 32-bit `ulock` if Apple
+    enables `_LIBCPP_AVAILABILITY_HAS_NEW_SYNC` in a future SDK.
+- **ARM64 `cpu_pause()` (`yield` vs `isb`) and Phase 2 `std::this_thread::yield()`:**
+  - On Apple M3 Max, `yield` outperforms `isb` across 8T–32T contended
+    short/medium critical sections and sharded `try_lock()` hopping: `isb`
+    flushes the pipeline (~10–15 ns), prolonging cross-cluster Phase 1 spinning
+    instead of transitioning cleanly to `sched_yield()` and `wait()`.
+  - Phase 2 `std::this_thread::yield()` is critical for oversubscription
+    fairness on Apple Silicon: omitting it caused 549×–620× `max/min`
+    starvation at 32T short CS and 85×–111× at 32T medium CS, whereas the
+    3-phase protocol bounds 32T fairness to ~3.7×–4.4× while still beating
+    `std::mutex` and `os_unfair_lock` on medium critical sections (~330 ns).
+- **Cache-line padding for callers (128 B on Apple Silicon vs 64 B on x86-64):**
+  `SpinLock` is intentionally unpadded (`4 B`) so compact structs pay minimal
+  overhead. Callers storing independent `SpinLock`s per shard or table slot
+  should align each shard to the target cache-line size — **128 bytes on Apple
+  Silicon (`hw.cachelinesize = 128`)**, not 64 bytes. On M3 Max, `alignas(64)`
+  packs two 4-byte locks per 128-byte cache line and incurs 2.25×–4.09× false
+  sharing on disjoint MT (`0.25–0.22 ns/op` at 8T–16T with `alignas(128)` vs
+  `1.02–0.58 ns/op` with `alignas(64)`) and 2.17×–2.59× on 8-shard `try_lock()`
+  hopping (`1.58–1.40 ns/op` at 16T–32T with `alignas(128)` vs `3.41–3.63 ns/op`
+  with `alignas(64)`).
 
 ---
 

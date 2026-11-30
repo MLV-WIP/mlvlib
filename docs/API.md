@@ -44,12 +44,16 @@ Internally: `SpinLock` uses a 4-byte 3-state `std::atomic<std::uint32_t>`
 / `WaitOnAddress` / `ulock` width (avoiding `libstdc++`'s global proxy waiter
 pool for 1-byte `std::atomic_flag`). Uncontended `lock()` and `try_lock()` are
 a single inline `0 -> 1` acquire CAS, and uncontended `unlock()` is a single
-release `exchange(0)` that skips `notify_one()` unless `kContended` was set.
+release `exchange(0)` that skips `notify_one()` unless `kContended` was set
+(also avoiding Apple `libc++`'s global contention table on uncontended unlocks).
 On contention, out-of-line `lock_contended()` runs a 3-phase protocol:
 exponentially backed-off `cpu_pause()` TTAS spins (`1, 2, 4, 8, 16, 32`,
 breaking early if `kContended`), one `std::this_thread::yield()`, then a
 Drepper 3-state `atomic<uint32_t>::wait(kContended)` loop (zero lost wakeups).
 Under ThreadSanitizer, acquire/release annotations publish happens-before edges.
+`SpinLock` itself is unpadded (`4 B` in release); callers storing per-shard
+locks in arrays should align each shard to the platform cache-line size (64 B
+on x86-64, 128 B on Apple Silicon) to avoid false sharing.
 
 ```cpp
 namespace mlvlib {
