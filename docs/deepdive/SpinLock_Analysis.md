@@ -1,5 +1,36 @@
 > Ported from slab-pool-allocator into mlvlib. The implementation now
 > lives in `mlvlib::SpinLock` (`mlvlib/spinlock.hpp`).
+>
+> **Update (2026-11-29 — 3-State Native 32-Bit Futex Redesign):**
+> `mlvlib::SpinLock` was redesigned from a 1-byte `std::atomic_flag` to a
+> 4-byte 3-state `std::atomic<std::uint32_t>` (`kUnlocked = 0`, `kLocked = 1`,
+> `kContended = 2`) following multi-threaded profiling on GCC 14 `libstdc++` /
+> Linux. Two performance bottlenecks in the original 1-byte design were
+> eliminated:
+> 1. **Global proxy waiter-pool serialization:** `std::atomic_flag::notify_one()`
+>    on 1-byte atomics cannot use a direct 32-bit futex on Linux `libstdc++`;
+>    it hashes `(addr >> 2) % 16` into a 16-entry global proxy waiter pool and
+>    performs a `seq_cst` atomic increment on every `unlock()`. Disjoint
+>    cache-line-aligned locks (`alignas(64)`) all collided on slot 0, capping
+>    scaling at ~30 ns/op across 4–8 cores. Switching to `std::atomic<uint32_t>`
+>    uses direct 32-bit futex (`WaitOnAddress` on Windows, `ulock` on macOS),
+>    and tracking `kContended` lets uncontended `unlock()` (`exchange(0)`) skip
+>    `notify_one()` entirely (16.5× speedup on 8T disjoint locks: 29.8 → 1.8 ns).
+> 2. **Timer-slack stalls in `sleep_for(ns)`:** `std::this_thread::sleep_for(1..16ns)`
+>    invoked Linux `nanosleep` (~50 µs timer slack) under real contention.
+>    `lock_contended()` now runs 3 phases: exponentially backed-off
+>    `detail::cpu_pause()` TTAS spins (`1, 2, 4, 8, 16, 32`, breaking early on
+>    `kContended`), one `std::this_thread::yield()`, then a Drepper 3-state
+>    `while (state_.exchange(kContended, acquire) != kUnlocked) state_.wait(kContended, relaxed);`
+>    loop (zero lost wakeups). `try_lock()` executes a direct `0 -> 1` CAS
+>    (preserving `kContended`), and `sizeof(SpinLock) == 4` in release builds.
+>
+> The current state machine, Ulrich Drepper ("Futexes Are Tricky", 2005,
+> Algorithm 3) protocol proof, and invariants are documented in
+> [docs/IMPLEMENTATION.md](../IMPLEMENTATION.md). The historical analysis below
+> documents the original 2025-10-20 `atomic_flag` design and memory-model
+> proofs; the acquire/release, TSan, spurious-wakeup, and lost-wakeup
+> invariants carry forward directly to the 3-state protocol.
 
 # Deep Analysis of SpinLock Implementation
 

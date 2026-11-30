@@ -81,6 +81,10 @@ namespace detail
 
 // Three-state hybrid TTAS spinlock backed by native 32-bit atomic::wait().
 //
+// Blocking/wakeup protocol follows Ulrich Drepper, "Futexes Are Tricky" (2005),
+// Algorithm 3 ("Mutex, Take 3"); see docs/IMPLEMENTATION.md for the full
+// state-machine proof and invariants.
+//
 // States:
 //   kUnlocked  (0) — free
 //   kLocked    (1) — held, no sleeping waiters
@@ -170,13 +174,16 @@ __attribute__((noinline))
 #endif
 inline void SpinLock::lock_contended()
 {
-    // Phase 1: Brief user-space TTAS spin with CPU pause while no waiters are
-    // already parked (state_ != kContended). Catches short critical sections
-    // without entering the kernel, and stops spinning immediately once heavy
-    // contention or oversubscription parks a waiter.
-    constexpr int kPauseSpins = 64;
-    for (int i = 0; i < kPauseSpins; ++i)
+    // Phase 1: Exponentially backed-off user-space TTAS spin (1, 2, 4, 8, 16, 32
+    // CPU pauses) while no waiters are parked (state_ != kContended). Staggering
+    // pause lengths reduces simultaneous CAS collisions under high contention
+    // while keeping short critical sections in user space.
+    for (int pauses = 1; pauses <= 32; pauses <<= 1)
     {
+        for (int p = 0; p < pauses; ++p)
+        {
+            detail::cpu_pause();
+        }
         const std::uint32_t cur = state_.load(std::memory_order_relaxed);
         if (cur == kContended)
         {
@@ -193,12 +200,28 @@ inline void SpinLock::lock_contended()
                 return;
             }
         }
-        detail::cpu_pause();
     }
 
-    // Phase 2: Park via native 32-bit atomic::wait(). Every thread reaching
-    // this loop acquires with kContended so unlock() wakes any remaining
-    // parked waiters (Drepper 3-state futex protocol; prevents lost wakeups).
+    // Phase 2: Yield once before escalating to kContended / futex wait so a
+    // preempted lock holder can finish without forcing every contender into
+    // kernel sleep/wake cycles.
+    if (state_.load(std::memory_order_relaxed) != kContended)
+    {
+        std::this_thread::yield();
+        std::uint32_t expected = kUnlocked;
+        if (state_.compare_exchange_weak(
+                expected, kLocked, std::memory_order_acquire, std::memory_order_relaxed))
+        {
+            TSAN_ANNOTATE_HAPPENS_AFTER(this);
+            mark_locked();
+            return;
+        }
+    }
+
+    // Phase 3: Park via native 32-bit atomic::wait() (Drepper, "Futexes Are
+    // Tricky", Algorithm 3). Every thread reaching this loop must acquire via
+    // exchange(kContended) so unlock() still wakes any remaining parked
+    // waiters (prevents lost wakeups; see docs/IMPLEMENTATION.md).
     while (state_.exchange(kContended, std::memory_order_acquire) != kUnlocked)
     {
         state_.wait(kContended, std::memory_order_relaxed);
@@ -211,12 +234,9 @@ inline void SpinLock::lock_contended()
 
 inline bool SpinLock::try_lock()
 {
-    if (state_.load(std::memory_order_relaxed) != kUnlocked)
-    {
-        return false; // Lock is already held elsewhere
-    }
-
-    // Attempt to acquire without blocking; preserves kContended if set.
+    // Direct 0 -> 1 CAS (avoids an extra load+branch on the overwhelmingly
+    // uncontended fast path such as sharded allocator try_lock()); preserves
+    // kContended if already set.
     std::uint32_t expected = kUnlocked;
     if (state_.compare_exchange_strong(
             expected, kLocked, std::memory_order_acquire, std::memory_order_relaxed))
@@ -233,6 +253,8 @@ inline void SpinLock::unlock()
 {
     mark_unlocked();
     TSAN_ANNOTATE_HAPPENS_BEFORE(this);
+    // Atomic exchange (not load+store) ensures a concurrent 1 -> 2 promotion
+    // in lock_contended() cannot be clobbered without waking the waiter.
     if (state_.exchange(kUnlocked, std::memory_order_release) == kContended) [[unlikely]]
     {
         state_.notify_one();

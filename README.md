@@ -9,7 +9,7 @@ across MLV projects (starting with [slab-pool-allocator](https://github.com/MLV-
 |--------|-----------|-------------|
 | `mlvlib/helper.hpp` | `mlvlib` | Debug flags, `print`/`println` shims, `runtime_assert`, KiB/MiB/GiB literals |
 | `mlvlib/lock_traits.hpp` | `mlvlib` | Lock concepts (`BasicLockable`, `Lockable`), `lock_traits<Lock>`, `assert_lock_held()` |
-| `mlvlib/spinlock.hpp` | `mlvlib` | Hybrid TTAS → backoff → `atomic_flag::wait` lock (`Lockable`) |
+| `mlvlib/spinlock.hpp` | `mlvlib` | Hybrid TTAS + pause/yield + 3-state native futex lock (`Lockable`) |
 | `mlvlib/null_lock.hpp` | `mlvlib` | No-op lock for single-threaded builds (empty in release, debug owner checks) |
 | `mlvlib/lifetimeobserver.hpp` | `mlvlib` | Intrusive weak liveness tracking for async callbacks |
 | `mlvlib/mlvlib.hpp` | — | Umbrella include |
@@ -19,7 +19,7 @@ across MLV projects (starting with [slab-pool-allocator](https://github.com/MLV-
 ```
 mlvlib/                 # public headers (#include "mlvlib/...")
 demos/                  # example programs
-docs/                   # API notes
+docs/                   # API and implementation guides
 docs/deepdive/          # longer design write-ups (SpinLock analysis)
 test/                   # Google Test suite
 ```
@@ -46,6 +46,7 @@ make coverage               # release + gcov/llvm-cov summary
 ## Documentation
 
 - [docs/API.md](docs/API.md) — API overview
+- [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) — Internal design, Drepper 3-state futex protocol, and invariants
 - [docs/deepdive/SpinLock_Analysis.md](docs/deepdive/SpinLock_Analysis.md) — SpinLock correctness deep dive
 
 ## License

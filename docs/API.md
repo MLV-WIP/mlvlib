@@ -39,11 +39,17 @@ repo root, or install prefix `include/`).
 Lightweight mutex for **short** critical sections. Models `BasicLockable`
 (`std::scoped_lock` / `std::unique_lock`). Non-copyable, non-movable.
 
-Internally: uncontended `lock()` is a single acquire TAS; on failure,
-`lock_contended()` does TTAS spin, per-thread staggered sleep backoff
-(low bits of hashed `thread::id`, then +7 ns per retry; no RNG), then
-`std::atomic_flag::wait`. Under ThreadSanitizer, acquire/release annotations
-publish happens-before edges.
+Internally: `SpinLock` uses a 4-byte 3-state `std::atomic<std::uint32_t>`
+(`kUnlocked = 0`, `kLocked = 1`, `kContended = 2`) matching native 32-bit futex
+/ `WaitOnAddress` / `ulock` width (avoiding `libstdc++`'s global proxy waiter
+pool for 1-byte `std::atomic_flag`). Uncontended `lock()` and `try_lock()` are
+a single inline `0 -> 1` acquire CAS, and uncontended `unlock()` is a single
+release `exchange(0)` that skips `notify_one()` unless `kContended` was set.
+On contention, out-of-line `lock_contended()` runs a 3-phase protocol:
+exponentially backed-off `cpu_pause()` TTAS spins (`1, 2, 4, 8, 16, 32`,
+breaking early if `kContended`), one `std::this_thread::yield()`, then a
+Drepper 3-state `atomic<uint32_t>::wait(kContended)` loop (zero lost wakeups).
+Under ThreadSanitizer, acquire/release annotations publish happens-before edges.
 
 ```cpp
 namespace mlvlib {
@@ -58,9 +64,9 @@ public:
 
 | Method | Description |
 |--------|-------------|
-| `lock()` | Blocks until acquired (spin → backoff → wait) |
-| `try_lock()` | Non-blocking; `true` if acquired |
-| `unlock()` | Release and wake one waiter; must be held by caller |
+| `lock()` | Blocks until acquired (pause backoff → yield → native 32-bit `wait()`) |
+| `try_lock()` | Non-blocking single `0 -> 1` CAS; `true` if acquired |
+| `unlock()` | Release (`exchange(0)`) and wake one waiter only when `kContended`; must be held by caller |
 
 Debug builds record the owner thread id (using a relaxed `std::atomic<std::thread::id>`)
 and abort on unlock-by-non-owner or unlock-without-hold. Debug builds also expose
@@ -68,12 +74,14 @@ TSan-clean introspection methods:
 
 | Method (`!NDEBUG` only) | Description |
 |-------------------------|-------------|
-| `debug_is_locked()` | `true` if the lock flag is currently set |
+| `debug_is_locked()` | `true` if `state_ != kUnlocked` |
 | `debug_is_owned_by_current_thread()` | `true` if `owner_` matches `std::this_thread::get_id()` |
 
-Release builds omit `owner_` and these methods (flag-only `SpinLock`).
+Release builds omit `owner_` and these methods (`sizeof(SpinLock) == 4`).
 
-Deep dive: [SpinLock Analysis](deepdive/SpinLock_Analysis.md).
+Implementation details (Drepper 3-state futex protocol & invariants):
+[IMPLEMENTATION.md](IMPLEMENTATION.md). Historical deep dive:
+[SpinLock Analysis](deepdive/SpinLock_Analysis.md).
 
 ---
 
