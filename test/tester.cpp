@@ -595,6 +595,91 @@ TEST(SpinLockTest, ManyThreads)
 }
 
 
+TEST(SpinLockTest, SizeMatchesNativeFutexWordInRelease)
+{
+    static_assert(sizeof(SpinLock) >= sizeof(std::uint32_t));
+#ifdef NDEBUG
+    static_assert(sizeof(SpinLock) == sizeof(std::uint32_t));
+#endif
+    SUCCEED();
+}
+
+
+// Exercises the 3-state (kUnlocked / kLocked / kContended) wakeup chain under
+// multiple parked waiters plus concurrent try_lock() steals. Any lost wakeup
+// on the kContended -> kUnlocked transition would hang this test.
+TEST(SpinLockTest, MultiWaiterWakeupChainAndTryLockSteal)
+{
+    constexpr int kRounds = 40;
+    constexpr int kWaiters = 6;
+    constexpr int kStealers = 2;
+
+    SpinLock lock;
+    std::uint64_t protected_count = 0;
+
+    for (int round = 0; round < kRounds; ++round)
+    {
+        lock.lock();
+
+        std::atomic<int> arrived{0};
+        std::atomic<bool> stop_stealers{false};
+        std::vector<std::thread> threads;
+        threads.reserve(static_cast<std::size_t>(kWaiters + kStealers));
+
+        for (int w = 0; w < kWaiters; ++w)
+        {
+            threads.emplace_back([&]() {
+                arrived.fetch_add(1, std::memory_order_release);
+                lock.lock();
+                ++protected_count;
+                // Brief hold so peer waiters park in atomic::wait(kContended).
+                std::this_thread::yield();
+                lock.unlock();
+            });
+        }
+
+        for (int s = 0; s < kStealers; ++s)
+        {
+            threads.emplace_back([&]() {
+                while (!stop_stealers.load(std::memory_order_acquire))
+                {
+                    if (lock.try_lock())
+                    {
+                        ++protected_count;
+                        lock.unlock();
+                    }
+                    else
+                    {
+                        std::this_thread::yield();
+                    }
+                }
+            });
+        }
+
+        while (arrived.load(std::memory_order_acquire) < kWaiters)
+        {
+            std::this_thread::yield();
+        }
+        // Let waiters spin past Phase 1 and park in Phase 2 (kContended).
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+        lock.unlock();
+
+        for (int w = 0; w < kWaiters; ++w)
+        {
+            threads[static_cast<std::size_t>(w)].join();
+        }
+        stop_stealers.store(true, std::memory_order_release);
+        for (int s = 0; s < kStealers; ++s)
+        {
+            threads[static_cast<std::size_t>(kWaiters + s)].join();
+        }
+    }
+
+    EXPECT_GE(protected_count, static_cast<std::uint64_t>(kRounds * kWaiters));
+}
+
+
 TEST(LifetimeObserverTest, SimpleObjectOwnership)
 {
     class TestObject: public LifetimeObserver

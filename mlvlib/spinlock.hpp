@@ -35,10 +35,13 @@
 
 #include <atomic>
 #include <cassert>
-#include <chrono>
 #include <cstddef>
-#include <functional>
+#include <cstdint>
 #include <thread>
+
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86) || defined(_M_ARM64) || defined(_M_ARM))
+#  include <intrin.h>
+#endif
 
 #include "lock_traits.hpp"
 
@@ -70,6 +73,23 @@ extern "C" {
 namespace mlvlib
 {
 
+namespace detail
+{
+    inline void cpu_pause() noexcept;
+} // namespace detail
+
+
+// Three-state hybrid TTAS spinlock backed by native 32-bit atomic::wait().
+//
+// States:
+//   kUnlocked  (0) — free
+//   kLocked    (1) — held, no sleeping waiters
+//   kContended (2) — held, one or more waiters may be blocked in wait()
+//
+// Using std::atomic<std::uint32_t> (native futex / WaitOnAddress / ulock word
+// width) avoids GCC libstdc++'s 16-entry global proxy waiter pool used for
+// 1-byte std::atomic_flag, and tracking kContended lets uncontended unlock()
+// skip notify_one() completely.
 class SpinLock
 {
 public:
@@ -86,6 +106,11 @@ public:
     bool debug_is_owned_by_current_thread() const noexcept;
 #endif
 
+private: // constants
+    static constexpr std::uint32_t kUnlocked  = 0;
+    static constexpr std::uint32_t kLocked    = 1;
+    static constexpr std::uint32_t kContended = 2;
+
 private: // methods
     SpinLock(const SpinLock&) = delete;
     SpinLock& operator=(const SpinLock&) = delete;
@@ -93,26 +118,44 @@ private: // methods
     SpinLock& operator=(SpinLock&&) = delete;
 
     // Debug-only owner tracking: catch unlock-by-non-owner / double-unlock.
-    // Release builds omit these members and checks (flag-only SpinLock).
+    // Release builds omit these members and checks (state-only SpinLock).
     void mark_locked();
     void mark_unlocked();
 
-    // Contended TTAS + backoff + wait. Kept out of lock()'s hot path so the
-    // uncontended acquire stays a thin TAS (no backoff frame setup).
+    // Contended TTAS + pause + native futex wait. Kept out of lock()'s hot
+    // path so uncontended acquire stays a single inline 0 -> 1 CAS.
     void lock_contended();
 
 private: // data members
-    std::atomic_flag lock_flag = ATOMIC_FLAG_INIT;
+    std::atomic<std::uint32_t> state_{kUnlocked};
 #ifndef NDEBUG
     std::atomic<std::thread::id> owner_{};
 #endif
 };
 
 
+inline void detail::cpu_pause() noexcept
+{
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+    __builtin_ia32_pause();
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__aarch64__) || defined(__arm__))
+    asm volatile("yield" ::: "memory");
+#elif defined(_MSC_VER) && (defined(_M_ARM64) || defined(_M_ARM))
+    __yield();
+#else
+    std::this_thread::yield();
+#endif
+}
+
+
 inline void SpinLock::lock()
 {
-    // Uncontended fast path: one acquire TAS, no locals for backoff/sleep.
-    if (!lock_flag.test_and_set(std::memory_order_acquire))
+    // Uncontended fast path: single 0 -> 1 CAS; preserves kContended if set.
+    std::uint32_t expected = kUnlocked;
+    if (state_.compare_exchange_strong(
+            expected, kLocked, std::memory_order_acquire, std::memory_order_relaxed)) [[likely]]
     {
         TSAN_ANNOTATE_HAPPENS_AFTER(this);
         mark_locked();
@@ -127,81 +170,61 @@ __attribute__((noinline))
 #endif
 inline void SpinLock::lock_contended()
 {
-    using namespace std::chrono_literals;
-
-    // Must live across loop iterations; resetting inside the loop
-    // would make the wait() fallback unreachable.
-    int backoff_count = 0;
-    auto wait_time = 0ns;
-
-    // Test-and-Test-and-set (TTAS) spin lock with escalating backoff
-    while (true)
+    // Phase 1: Brief user-space TTAS spin with CPU pause while no waiters are
+    // already parked (state_ != kContended). Catches short critical sections
+    // without entering the kernel, and stops spinning immediately once heavy
+    // contention or oversubscription parks a waiter.
+    constexpr int kPauseSpins = 64;
+    for (int i = 0; i < kPauseSpins; ++i)
     {
-        // First, spin while the lock appears to be held
-        for (int i = 0; i < 100; ++i)
+        const std::uint32_t cur = state_.load(std::memory_order_relaxed);
+        if (cur == kContended)
         {
-            if (!lock_flag.test(std::memory_order_relaxed))
+            break;
+        }
+        if (cur == kUnlocked)
+        {
+            std::uint32_t expected = kUnlocked;
+            if (state_.compare_exchange_weak(
+                    expected, kLocked, std::memory_order_acquire, std::memory_order_relaxed))
             {
-                // Lock appears free, try to acquire
-                break;
+                TSAN_ANNOTATE_HAPPENS_AFTER(this);
+                mark_locked();
+                return;
             }
-            std::this_thread::yield();
         }
-
-        // Then, attempt to acquire the lock
-        if (!lock_flag.test_and_set(std::memory_order_acquire))
-        {
-            TSAN_ANNOTATE_HAPPENS_AFTER(this);
-            mark_locked();
-            return; // Lock acquired
-        }
-
-        // Per-thread staggered base backoff (no RNG).
-        // thread::id is opaque, so hash then take the low 4 bits; +1 → 1..16 ns.
-        // Same thread always gets the same base; each backoff loop adds 7 ns.
-        if (backoff_count == 0)
-        {
-            thread_local static const auto kBaseBackoff = [] {
-                using namespace std::chrono_literals;
-                const std::size_t h =
-                    std::hash<std::thread::id>{}(std::this_thread::get_id());
-                return (1 + (h & 0xfu)) * 1ns;
-            }();
-            wait_time = kBaseBackoff;
-        }
-
-        // Failed to acquire - linear escalate then block
-        if (backoff_count < 10)
-        {
-            std::this_thread::sleep_for(wait_time);
-            wait_time += 7ns;
-            ++backoff_count;
-        }
-        else
-        {
-            // After 10 attempts, use efficient blocking
-            lock_flag.wait(true, std::memory_order_relaxed);
-            // Loop back to try acquiring again
-        }
+        detail::cpu_pause();
     }
+
+    // Phase 2: Park via native 32-bit atomic::wait(). Every thread reaching
+    // this loop acquires with kContended so unlock() wakes any remaining
+    // parked waiters (Drepper 3-state futex protocol; prevents lost wakeups).
+    while (state_.exchange(kContended, std::memory_order_acquire) != kUnlocked)
+    {
+        state_.wait(kContended, std::memory_order_relaxed);
+    }
+
+    TSAN_ANNOTATE_HAPPENS_AFTER(this);
+    mark_locked();
 }
 
 
 inline bool SpinLock::try_lock()
 {
-    if (lock_flag.test(std::memory_order_relaxed))
+    if (state_.load(std::memory_order_relaxed) != kUnlocked)
     {
         return false; // Lock is already held elsewhere
     }
 
-    // Attempt to acquire the lock without blocking
-    if (!lock_flag.test_and_set(std::memory_order_acquire))
+    // Attempt to acquire without blocking; preserves kContended if set.
+    std::uint32_t expected = kUnlocked;
+    if (state_.compare_exchange_strong(
+            expected, kLocked, std::memory_order_acquire, std::memory_order_relaxed))
     {
         TSAN_ANNOTATE_HAPPENS_AFTER(this);
         mark_locked();
-        return true; // Lock acquired
+        return true;
     }
-    // Lock not acquired; return immediately
     return false;
 }
 
@@ -210,8 +233,10 @@ inline void SpinLock::unlock()
 {
     mark_unlocked();
     TSAN_ANNOTATE_HAPPENS_BEFORE(this);
-    lock_flag.clear(std::memory_order_release);
-    lock_flag.notify_one();
+    if (state_.exchange(kUnlocked, std::memory_order_release) == kContended) [[unlikely]]
+    {
+        state_.notify_one();
+    }
 }
 
 
@@ -238,7 +263,7 @@ inline void SpinLock::mark_unlocked()
 #ifndef NDEBUG
 inline bool SpinLock::debug_is_locked() const noexcept
 {
-    return lock_flag.test(std::memory_order_relaxed);
+    return state_.load(std::memory_order_relaxed) != kUnlocked;
 }
 
 
