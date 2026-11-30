@@ -226,9 +226,13 @@ for intrusive liveness checks:
 ## Debugging & sanitizers
 
 `mlvlib` tests run under mutually exclusive sanitizer profiles in `Makefile`:
-- `BUILD_TYPE=addrsan`: ASan + LSan + UBSan (`-DDEBUG -O0 -g`).
+- `BUILD_TYPE=addrsan`: ASan + UBSan (`-DDEBUG -O0 -g`), plus LSan on Linux
+  (LSan is automatically skipped on macOS where Apple Clang does not support
+  `-fsanitize=leak`).
 - `BUILD_TYPE=threadsan`: TSan (`-DDEBUG -O0 -g`, UBSan disabled for TSan
   compatibility); `SpinLockTest.MultiWaiterWakeupChainAndTryLockSteal` exercises
   the 3-state `kContended` wakeup chain under concurrent `try_lock()` steals.
 - `BUILD_TYPE=release`: `-DNDEBUG -O3`, guarding release-only layout invariants
   (`sizeof(SpinLock) == sizeof(std::uint32_t)`, `std::is_empty_v<NullLock>`).
+  `make coverage` selects `gcov` (GCC), `llvm-cov` (Linux/Homebrew Clang), or
+  `xcrun llvm-cov` (macOS Apple Clang).

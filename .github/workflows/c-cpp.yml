@@ -63,3 +63,39 @@ jobs:
     - name: coverage report
       if: matrix.sanitizer-config.name == 'release'
       run: make coverage
+
+  build-macos:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # auto = newest dialect Apple Clang accepts; c++20 pins the floor.
+        cxxstd: [auto, c++20]
+        sanitizer-config:
+          - name: release
+            enable-flags: "--enable-coverage"
+            build-type: "release"
+          - name: addrsan
+            # Let configure auto-select ASan + UBSan and skip LSan on macOS.
+            enable-flags: ""
+            build-type: "addrsan"
+          - name: threadsan
+            enable-flags: "--enable-tsan"
+            build-type: "threadsan"
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install Google Test
+      run: brew install googletest
+    - name: configure (${{ matrix.sanitizer-config.name }}, cxxstd=${{ matrix.cxxstd }})
+      run: ./configure ${{ matrix.sanitizer-config.enable-flags }} --enable-tests --enable-demo --build-type=${{ matrix.sanitizer-config.build-type }} --with-cxxstd=${{ matrix.cxxstd }}
+    - name: make
+      run: make
+    - name: make test
+      run: make test
+    - name: make demo
+      if: matrix.sanitizer-config.name == 'release'
+      run: make demo
+    - name: coverage report
+      if: matrix.sanitizer-config.name == 'release'
+      run: make coverage

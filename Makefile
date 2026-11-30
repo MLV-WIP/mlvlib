@@ -7,9 +7,11 @@
 -include config.mk
 
 # Default values (used if config.mk doesn't exist)
+HOST_OS ?= $(shell uname -s)
 PREFIX ?= /usr/local
 CXX ?= c++
 IS_CLANG ?= no
+LLVM_COV ?=
 BUILD_TYPE ?= addrsan
 ENABLE_TESTS ?= yes
 ENABLE_DEMO ?= yes
@@ -21,13 +23,19 @@ ENABLE_UBSAN ?= auto
 ENABLE_TSAN ?= auto
 ENABLE_COVERAGE ?= auto
 
-# Auto-detect Google Test if not specified
+# Auto-detect Google Test if not specified (prefer Homebrew active opt links on macOS)
 ifndef GTEST_DIR
-    ifneq ($(wildcard /opt/homebrew/Cellar/googletest/*),)
-        GTEST_DIR := $(shell ls -d /opt/homebrew/Cellar/googletest/* | head -n1)
-    else ifneq ($(wildcard /usr/local/include/gtest),)
+    ifneq ($(wildcard /opt/homebrew/opt/googletest/include/gtest/gtest.h),)
+        GTEST_DIR := /opt/homebrew/opt/googletest
+    else ifneq ($(wildcard /opt/homebrew/include/gtest/gtest.h),)
+        GTEST_DIR := /opt/homebrew
+    else ifneq ($(wildcard /usr/local/opt/googletest/include/gtest/gtest.h),)
+        GTEST_DIR := /usr/local/opt/googletest
+    else ifneq ($(wildcard /usr/local/include/gtest/gtest.h),)
         GTEST_DIR := /usr/local
-    else ifneq ($(wildcard /usr/include/gtest),)
+    else ifneq ($(wildcard /opt/local/include/gtest/gtest.h),)
+        GTEST_DIR := /opt/local
+    else ifneq ($(wildcard /usr/include/gtest/gtest.h),)
         GTEST_DIR := /usr
     endif
 endif
@@ -58,6 +66,11 @@ WARNINGS := -Wall -Wextra -Wpedantic -Werror
 ifeq ($(ENABLE_TESTS),yes)
     INCLUDES += -I$(GTEST_DIR)/include
     LDLIBS := -L$(GTEST_DIR)/lib -lgtest
+    ifeq ($(HOST_OS),Darwin)
+        ifneq ($(GTEST_DIR),/usr)
+            LDLIBS += -Wl,-rpath,$(GTEST_DIR)/lib
+        endif
+    endif
 endif
 
 # Base flags
@@ -89,13 +102,15 @@ else ifeq ($(BUILD_TYPE),addrsan)
         CXXFLAGS += -fsanitize=address
         LDFLAGS += -fsanitize=address
     endif
-    # LeakSanitizer
-	ifeq ($(ENABLE_LSAN),yes)
-		CXXFLAGS += -fsanitize=leak
-		LDFLAGS += -fsanitize=leak
-	else ifeq ($(ENABLE_LSAN),auto)
-		CXXFLAGS += -fsanitize=leak
-		LDFLAGS += -fsanitize=leak
+    # LeakSanitizer (unsupported by Apple Clang on macOS; skip in auto mode on Darwin)
+    ifeq ($(ENABLE_LSAN),yes)
+        CXXFLAGS += -fsanitize=leak
+        LDFLAGS += -fsanitize=leak
+    else ifeq ($(ENABLE_LSAN),auto)
+        ifneq ($(HOST_OS),Darwin)
+            CXXFLAGS += -fsanitize=leak
+            LDFLAGS += -fsanitize=leak
+        endif
     endif
     # UndefinedBehaviorSanitizer
     ifeq ($(ENABLE_UBSAN),yes)
@@ -222,8 +237,8 @@ $(OBJDIR)/$(TESTER_TARGET): $(TESTER_SRC) $(HEADERS) | $(OBJDIR)
 	$(Q)$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 	$(Q)rm -f $(BASEOBJDIR)/$(TESTER_TARGET)
 	$(Q)ln -s $(OBJDIRNAME)/$(TESTER_TARGET) $(BASEOBJDIR)/$(TESTER_TARGET)
+# Stale .gcda cannot merge after instrumentation changes (corrupt arc tag).
 ifeq ($(ENABLE_COVERAGE),yes)
-	# Stale .gcda cannot merge after instrumentation changes (corrupt arc tag).
 	$(Q)rm -f $(OBJDIR)/*.gcda $(OBJDIR)/*.gcov
 endif
 
@@ -242,14 +257,14 @@ $(OBJDIR)/$(DEMO_LIFETIME_TARGET): $(DEMO_LIFETIME_SRC) $(HEADERS) | $(OBJDIR)
 
 # Run tests
 test: $(OBJDIR)/$(TESTER_TARGET)
+# Fresh counters for this run (avoids merge with older .gcda after edits).
 ifeq ($(ENABLE_COVERAGE),yes)
-	# Fresh counters for this run (avoids merge with older .gcda after edits).
 	$(Q)rm -f $(OBJDIR)/*.gcda
 endif
 	$(ECHO) "  RUN     $(TESTER_TARGET)"
 	$(Q)$(OBJDIR)/$(TESTER_TARGET)
 
-# Coverage summary (ENABLE_COVERAGE=yes). Clang → llvm-cov; GCC → gcov.
+# Coverage summary (ENABLE_COVERAGE=yes). Clang → llvm-cov (or xcrun llvm-cov on macOS); GCC → gcov.
 coverage: test
 ifeq ($(ENABLE_COVERAGE),yes)
 	$(ECHO) "  COVERAGE $(OBJDIR)"
@@ -267,10 +282,20 @@ ifeq ($(ENABLE_COVERAGE),yes)
 	rm -f "$(OBJDIR)"/*.gcov; \
 	cd $(OBJDIR); \
 	if [ "$$is_clang" = "yes" ]; then \
-		llvm-cov gcov -o . "$$stem"; \
+		llvm_cov="$(LLVM_COV)"; \
+		if [ -n "$$llvm_cov" ] && [ -x "$$llvm_cov" ]; then \
+			"$$llvm_cov" gcov -o . "$$stem"; \
+		elif command -v llvm-cov >/dev/null 2>&1; then \
+			llvm-cov gcov -o . "$$stem"; \
+		elif command -v xcrun >/dev/null 2>&1 && xcrun --find llvm-cov >/dev/null 2>&1; then \
+			xcrun llvm-cov gcov -o . "$$stem"; \
+		else \
+			echo "llvm-cov not found (install Xcode Command Line Tools or LLVM)"; \
+			exit 1; \
+		fi; \
 	else \
 		gcov -o . "$$stem"; \
-	fi 2>&1 | awk '/^File '\''(mlvlib|test)\//{show=1; print; next} \
+	fi 2>&1 | awk '/^File '\''(.*\/)?(mlvlib|test)\//{show=1; print; next} \
 		show && /Lines executed/{print; show=0}' || true; \
 	echo "Coverage notes under $(OBJDIR)/*.gcov"
 else
@@ -291,9 +316,10 @@ install:
 	$(Q)install -d $(PREFIX)/share/doc/mlvlib
 	$(Q)install -d $(PREFIX)/share/doc/mlvlib/deepdive
 	$(Q)install -m 644 LICENSE README.md $(PREFIX)/share/doc/mlvlib/
-	$(Q)if [ -f $(APIDOCS)/API.md ]; then \
-		install -m 644 $(APIDOCS)/API.md $(PREFIX)/share/doc/mlvlib/; \
-	fi
+	$(Q)for f in $(APIDOCS)/API.md $(APIDOCS)/IMPLEMENTATION.md; do \
+		[ -f "$$f" ] || continue; \
+		install -m 644 "$$f" $(PREFIX)/share/doc/mlvlib/; \
+	done
 	$(Q)if [ -d $(DEEPDIVEDIR) ]; then \
 		for f in $(DEEPDIVEDIR)/*.md; do \
 			[ -f "$$f" ] || continue; \
@@ -354,6 +380,7 @@ help:
 	@echo "  make BUILD_TYPE=threadsan  # ThreadSanitizer (UBSan opt-in), implies debug"
 	@echo ""
 	@echo "Current configuration:"
+	@echo "  Host OS:       $(HOST_OS)"
 	@echo "  Build type:    $(BUILD_TYPE)"
 	@echo "  Compiler:      $(CXX)"
 	@echo "  Tests:         $(ENABLE_TESTS)"

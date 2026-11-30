@@ -38,10 +38,34 @@ make demo
 ```bash
 make BUILD_TYPE=debug
 make BUILD_TYPE=release
-make BUILD_TYPE=addrsan     # default
+make BUILD_TYPE=addrsan     # default (ASan + UBSan; + LSan on Linux)
 make BUILD_TYPE=threadsan
-make coverage               # release + gcov/llvm-cov summary
+make coverage               # release + gcov / llvm-cov / xcrun llvm-cov summary
 ```
+
+## macOS
+
+Requires Xcode Command Line Tools (15.3+ for C++20 `<format>`) and Google Test
+for the test suite:
+
+```bash
+xcode-select --install
+brew install googletest
+./configure --enable-tests --enable-demo
+make && make test && make demo
+make coverage               # uses xcrun llvm-cov automatically on Apple Clang
+```
+
+- Google Test is auto-detected from Homebrew (`brew --prefix googletest`,
+  `/opt/homebrew/opt/googletest`, `/usr/local/opt/googletest`), MacPorts
+  (`/opt/local`), or `pkg-config`, with `-Wl,-rpath` added automatically for
+  `dyld`.
+- `BUILD_TYPE=addrsan` automatically runs ASan + UBSan and skips LeakSanitizer
+  (unsupported by Apple Clang on macOS). `BUILD_TYPE=threadsan` works out of
+  the box on Apple Silicon and Intel Macs.
+- To build with Homebrew LLVM instead of Apple Clang:
+  `./configure --with-cxx=/opt/homebrew/opt/llvm/bin/clang++` (pairs with the
+  matching `llvm-cov` automatically).
 
 ## Documentation
 
