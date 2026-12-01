@@ -39,7 +39,9 @@
 #include <cstddef>
 #include <cstdlib>
 #include <iostream>
+#include <new>
 #include <string>
+#include <utility>
 #include <version>
 #include <format>
 #include <source_location>
@@ -79,6 +81,40 @@ namespace mlvlib
         return value * 1024 * 1024 * 1024;
     }
 
+
+    // Minimum spacing that keeps independently mutated objects (especially
+    // locks in arrays / per-shard metadata) from false-sharing a cache line.
+    //
+    // Apple Silicon L1/L2 lines are 128 bytes, but both Apple libc++ and many
+    // libstdc++ builds still advertise std::hardware_destructive_interference_size
+    // as 64. Prefer the architectural line size on Apple aarch64; otherwise use
+    // the standard constant when available, falling back to 64.
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+    inline constexpr std::size_t hardware_destructive_interference_size = 128;
+#elif defined(__cpp_lib_hardware_interference_size)
+    inline constexpr std::size_t hardware_destructive_interference_size =
+        std::hardware_destructive_interference_size;
+#else
+    inline constexpr std::size_t hardware_destructive_interference_size = 64;
+#endif
+
+    // Cache-line-padded wrapper for independently contended objects (e.g. an
+    // array of SpinLock). Keep SpinLock / NullLock themselves compact; put this
+    // around instances that sit next to each other in memory.
+    template<typename T>
+    struct alignas(hardware_destructive_interference_size) cache_line_aligned
+    {
+        T value{};
+
+        cache_line_aligned() = default;
+        explicit cache_line_aligned(const T& v) : value(v) {}
+        explicit cache_line_aligned(T&& v) : value(std::move(v)) {}
+
+        T& operator*() noexcept { return value; }
+        const T& operator*() const noexcept { return value; }
+        T* operator->() noexcept { return &value; }
+        const T* operator->() const noexcept { return &value; }
+    };
 
 
     // format is required (C++20 library completeness; see configure).

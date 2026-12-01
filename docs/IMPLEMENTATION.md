@@ -32,7 +32,7 @@ Architecture, concurrency protocols, invariants, and design trade-offs for
 | `mlvlib/null_lock.hpp` | Zero-overhead no-op lock for single-threaded builds (`NullLock`) |
 | `mlvlib/lock_traits.hpp` | C++20 lock concepts (`BasicLockable`, `Lockable`), `lock_traits<L>`, `assert_lock_held()` |
 | `mlvlib/lifetimeobserver.hpp` | Intrusive strong/weak liveness control block (`LifetimeObserver`) |
-| `mlvlib/helper.hpp` | Print/debug-print shims, `runtime_assert`, binary size literals |
+| `mlvlib/helper.hpp` | Print/debug-print shims, `runtime_assert`, binary size literals, cache-line helpers |
 
 `mlvlib` is header-only (C++20 minimum, tested through C++26) with no external
 runtime dependencies beyond the C++ standard library.
@@ -212,13 +212,15 @@ divergence:
 - **Cache-line padding for callers (128 B on Apple Silicon vs 64 B on x86-64):**
   `SpinLock` is intentionally unpadded (`4 B`) so compact structs pay minimal
   overhead. Callers storing independent `SpinLock`s per shard or table slot
-  should align each shard to the target cache-line size — **128 bytes on Apple
-  Silicon (`hw.cachelinesize = 128`)**, not 64 bytes. On M3 Max, `alignas(64)`
-  packs two 4-byte locks per 128-byte cache line and incurs 2.25×–4.09× false
-  sharing on disjoint MT (`0.25–0.22 ns/op` at 8T–16T with `alignas(128)` vs
-  `1.02–0.58 ns/op` with `alignas(64)`) and 2.17×–2.59× on 8-shard `try_lock()`
-  hopping (`1.58–1.40 ns/op` at 16T–32T with `alignas(128)` vs `3.41–3.63 ns/op`
-  with `alignas(64)`).
+  should space them with `mlvlib::hardware_destructive_interference_size`
+  (exposed as `mlvlib::cache_line_aligned<T>`) — **128 bytes on Apple Silicon**
+  (`hw.cachelinesize = 128`), even when `std::hardware_destructive_interference_size`
+  still reports 64. On M3 Max, `alignas(64)` packs two 4-byte locks per
+  128-byte cache line and incurs 2.25×–4.09× false sharing on disjoint MT
+  (`0.25–0.22 ns/op` at 8T–16T with `alignas(128)` vs `1.02–0.58 ns/op` with
+  `alignas(64)`) and 2.17×–2.59× on 8-shard `try_lock()` hopping
+  (`1.58–1.40 ns/op` at 16T–32T with `alignas(128)` vs `3.41–3.63 ns/op` with
+  `alignas(64)`).
 
 ---
 
@@ -280,6 +282,9 @@ for intrusive liveness checks:
   both `VDEBUG` is defined and `NDEBUG` is not.
 - `runtime_assert` (debug-only abort with `std::source_location`).
 - Binary size user-defined literals (`_KB`, `_MB`, `_GB`).
+- `hardware_destructive_interference_size` and `cache_line_aligned<T>` for
+  spacing independently contended objects (128 B on Apple Silicon; otherwise
+  the standard interference size or 64 B).
 
 ---
 

@@ -7,7 +7,7 @@ across MLV projects (starting with [slab-pool-allocator](https://github.com/MLV-
 
 | Header | Namespace | Description |
 |--------|-----------|-------------|
-| `mlvlib/helper.hpp` | `mlvlib` | Debug flags, `print`/`println` shims, `runtime_assert`, KiB/MiB/GiB literals |
+| `mlvlib/helper.hpp` | `mlvlib` | Debug flags, `print`/`println` shims, `runtime_assert`, KiB/MiB/GiB literals, cache-line helpers |
 | `mlvlib/lock_traits.hpp` | `mlvlib` | Lock concepts (`BasicLockable`, `Lockable`), `lock_traits<Lock>`, `assert_lock_held()` |
 | `mlvlib/spinlock.hpp` | `mlvlib` | Hybrid TTAS + pause/yield + 3-state native futex lock (`Lockable`) |
 | `mlvlib/null_lock.hpp` | `mlvlib` | No-op lock for single-threaded builds (empty in release, debug owner checks) |
