@@ -6,7 +6,7 @@ Unless noted, types and helpers live in namespace `mlvlib`.
 
 | Header | Contents |
 |--------|----------|
-| `mlvlib/helper.hpp` | Debug flags, print shims, `runtime_assert`, size literals |
+| `mlvlib/helper.hpp` | Debug flags, print shims, `runtime_assert`, size literals, `hardware_destructive_interference_size`, `cache_line_aligned` |
 | `mlvlib/lock_traits.hpp` | Lock concepts (`BasicLockable`, `Lockable`, `DebugIntrospectableLock`), `lock_traits<Lock>`, `assert_lock_held()`, `MLVLIB_NO_UNIQUE_ADDRESS` |
 | `mlvlib/spinlock.hpp` | `SpinLock` + `lock_traits<SpinLock>` |
 | `mlvlib/null_lock.hpp` | `NullLock` (no-op lock for single-threaded builds) + `lock_traits<NullLock>` |
@@ -26,6 +26,8 @@ repo root, or install prefix `include/`).
 |--------|-------------|
 | `DEBUG_BUILD` / `VERBOSE_DEBUG` | Compile-time flags (`NDEBUG` / `VDEBUG`) |
 | `operator""_KB` / `_MB` / `_GB` | Binary (1024-based) size literals |
+| `hardware_destructive_interference_size` | Cache-line spacing for independently mutated objects (`128` on Apple Silicon, else stable `64`; avoids `std::hardware_destructive_interference_size` because GCC flags it as ABI-unstable under `-Werror=interference-size`) |
+| `cache_line_aligned<T>` | `alignas(hardware_destructive_interference_size)` wrapper around `T` (use for arrays of locks; keep `SpinLock`/`NullLock` themselves unpadded) |
 | `print` / `println` | C++23 `std::print` when available; else `std::format` shim |
 | `debug_print` / `debug_println` | Macros: no-op (args not evaluated) unless `VDEBUG` and not `NDEBUG`; otherwise forward to typed impls. Call unqualified — not `mlvlib::debug_print(...)` |
 | `runtime_assert` | Debug-only abort with `source_location`; no-op in release |
@@ -51,9 +53,12 @@ exponentially backed-off `cpu_pause()` TTAS spins (`1, 2, 4, 8, 16, 32`,
 breaking early if `kContended`), one `std::this_thread::yield()`, then a
 Drepper 3-state `atomic<uint32_t>::wait(kContended)` loop (zero lost wakeups).
 Under ThreadSanitizer, acquire/release annotations publish happens-before edges.
-`SpinLock` itself is unpadded (`4 B` in release); callers storing per-shard
-locks in arrays should align each shard to the platform cache-line size (64 B
-on x86-64, 128 B on Apple Silicon) to avoid false sharing.
+`SpinLock` itself is unpadded (`4 B` in release). Callers storing per-shard
+locks or other independently contended objects in arrays should space them by
+`mlvlib::hardware_destructive_interference_size` (for example
+`mlvlib::cache_line_aligned<mlvlib::SpinLock>`) so adjacent instances do not
+false-share — especially on Apple Silicon, where the architectural line is
+128 B but many standard libraries still advertise 64.
 
 ```cpp
 namespace mlvlib {

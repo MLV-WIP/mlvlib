@@ -605,6 +605,39 @@ TEST(SpinLockTest, SizeMatchesNativeFutexWordInRelease)
 }
 
 
+TEST(HelperTest, CacheLineAlignedLockPrimitiveSpacing)
+{
+    static_assert(mlvlib::hardware_destructive_interference_size >= 64);
+    static_assert(
+        (mlvlib::hardware_destructive_interference_size
+         & (mlvlib::hardware_destructive_interference_size - 1)) == 0);
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+    static_assert(mlvlib::hardware_destructive_interference_size == 128);
+#endif
+
+    // SpinLock stays compact in release; the padded wrapper owns the gap.
+#ifdef NDEBUG
+    static_assert(sizeof(SpinLock) == sizeof(std::uint32_t));
+#endif
+    static_assert(alignof(mlvlib::cache_line_aligned<SpinLock>)
+                  == mlvlib::hardware_destructive_interference_size);
+    static_assert(sizeof(mlvlib::cache_line_aligned<SpinLock>)
+                  == mlvlib::hardware_destructive_interference_size);
+
+    mlvlib::cache_line_aligned<SpinLock> locks[2]{};
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(&locks[1])
+                  - reinterpret_cast<std::uintptr_t>(&locks[0]),
+              mlvlib::hardware_destructive_interference_size);
+
+    // Each padded slot is an independent lock (spacing must not alias state_).
+    locks[0]->lock();
+    EXPECT_FALSE(locks[0]->try_lock());
+    EXPECT_TRUE(locks[1]->try_lock());
+    locks[1]->unlock();
+    locks[0]->unlock();
+}
+
+
 // Exercises the 3-state (kUnlocked / kLocked / kContended) wakeup chain under
 // multiple parked waiters plus concurrent try_lock() steals. Any lost wakeup
 // on the kContended -> kUnlocked transition would hang this test.
