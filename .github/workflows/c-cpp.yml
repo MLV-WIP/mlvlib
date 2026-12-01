@@ -1,4 +1,6 @@
-name: C/C++ CI
+# Build/test gate. Plain name — workflow_run.workflows is a glob and
+# chokes on '/' and '+' (actions/runner#3763).
+name: Validation
 
 on:
   push:
