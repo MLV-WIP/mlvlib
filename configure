@@ -32,9 +32,11 @@ VERBOSE="no"
 REQUESTED_CXXSTD=""
 
 # Detected values
+HOST_OS=$(uname -s)
 DETECTED_CXX=""
 DETECTED_GTEST=""
 IS_CLANG="no"
+LLVM_COV=""
 HAS_CXX20="no"
 HAS_CXX23="no"
 HAS_CXX26="no"
@@ -42,6 +44,8 @@ CXXSTD="-std=c++20"
 HAS_FORMAT="no"
 HAS_PRINT="no"
 HAS_ATOMIC_WAIT="no"
+
+trap 'rm -f conftest.cpp conftest conftest.o' EXIT
 
 # Functions
 print_info() {
@@ -66,7 +70,7 @@ Usage: ./configure [OPTION]...
 
 Configuration:
   --prefix=PREFIX         installation prefix [$PREFIX]
-  --build-type=TYPE       build type: debug, release, memsan, threadsan [$BUILD_TYPE]
+  --build-type=TYPE       build type: debug, release, addrsan, memsan, threadsan [$BUILD_TYPE]
 
 Optional Features:
   --enable-tests          build test suite [default: yes]
@@ -197,9 +201,18 @@ case $BUILD_TYPE in
 esac
 
 # Auto-detect sanitizers for build type
+LSAN_AUTO_SKIPPED_MACOS="no"
 if [ "$BUILD_TYPE" = "addrsan" ]; then
     ENABLE_ASAN="yes"
-    [ "$ENABLE_LSAN" = "auto" ] && ENABLE_LSAN="yes"
+    if [ "$ENABLE_LSAN" = "auto" ]; then
+        if [ "$HOST_OS" = "Darwin" ]; then
+            # Apple Clang does not support -fsanitize=leak on macOS (esp. arm64).
+            ENABLE_LSAN="no"
+            LSAN_AUTO_SKIPPED_MACOS="yes"
+        else
+            ENABLE_LSAN="yes"
+        fi
+    fi
     [ "$ENABLE_UBSAN" = "auto" ] && ENABLE_UBSAN="yes"
     ENABLE_MSAN="no"
     ENABLE_TSAN="no"
@@ -288,9 +301,22 @@ fi
 CXX_VERSION=$($DETECTED_CXX --version | head -n1)
 print_info "Compiler version: $CXX_VERSION"
 
-# Check if compiler is clang
-if $DETECTED_CXX --version | grep -q "clang"; then
+# Check if compiler is clang (handles both upstream clang and Apple clang)
+if $DETECTED_CXX --version | grep -qi "clang"; then
     IS_CLANG="yes"
+    # Match llvm-cov to the selected Clang toolchain first (e.g. Homebrew LLVM),
+    # then PATH, then Xcode's xcrun on macOS.
+    CXX_PATH=$(command -v "$DETECTED_CXX" 2>/dev/null || true)
+    if [ -n "$CXX_PATH" ] && [ -x "$(dirname "$CXX_PATH")/llvm-cov" ]; then
+        LLVM_COV="$(dirname "$CXX_PATH")/llvm-cov"
+    elif command -v llvm-cov &> /dev/null; then
+        LLVM_COV=$(command -v llvm-cov)
+    elif [ "$HOST_OS" = "Darwin" ] && command -v xcrun &> /dev/null; then
+        XCRUN_LLVM_COV=$(xcrun --find llvm-cov 2>/dev/null || true)
+        if [ -n "$XCRUN_LLVM_COV" ]; then
+            LLVM_COV="$XCRUN_LLVM_COV"
+        fi
+    fi
 fi
 
 # Probe dialects and select one. Acceptance is "does -std=… compile a trivial
@@ -412,7 +438,12 @@ else
     HAS_FORMAT="no"
     print_error "std::format: no"
     print_error "A working <format> implementation is required (C++20 library completeness)."
-    print_error "Upgrade libstdc++/libc++ or the compiler; this project does not vendor a format polyfill."
+    if [ "$HOST_OS" = "Darwin" ]; then
+        print_error "On macOS, install Xcode Command Line Tools 15.3+ (xcode-select --install)"
+        print_error "or Homebrew LLVM (brew install llvm; --with-cxx=/opt/homebrew/opt/llvm/bin/clang++)."
+    else
+        print_error "Upgrade libstdc++/libc++ or the compiler; this project does not vendor a format polyfill."
+    fi
     rm -f conftest.cpp conftest
     exit 1
 fi
@@ -443,26 +474,26 @@ rm -f conftest.cpp conftest conftest.o
 
 # std::ranges not required by mlvlib (allocator consumers may still need it).
 
-# Check for atomic_flag::wait
-print_info "Checking for atomic_flag::wait..."
+# Check for 32-bit atomic::wait / notify_one (used by 3-state SpinLock)
+print_info "Checking for atomic<uint32_t>::wait..."
 cat > conftest.cpp << 'EOF'
 #include <atomic>
+#include <cstdint>
 int main() {
-    std::atomic_flag flag = ATOMIC_FLAG_INIT;
-    flag.test_and_set();
-    flag.wait(true);
-    flag.clear();
-    flag.notify_one();
+    std::atomic<std::uint32_t> state{0};
+    state.store(1, std::memory_order_relaxed);
+    state.wait(2, std::memory_order_relaxed);
+    state.notify_one();
     return 0;
 }
 EOF
 
 if $DETECTED_CXX $CXXSTD conftest.cpp -o conftest 2>/dev/null; then
     HAS_ATOMIC_WAIT="yes"
-    print_success "atomic_flag::wait: yes"
+    print_success "atomic<uint32_t>::wait: yes"
 else
     HAS_ATOMIC_WAIT="no"
-    print_error "atomic_flag::wait: no"
+    print_error "atomic<uint32_t>::wait: no"
     print_error "This project requires C++20 atomic wait/notify support"
     rm -f conftest.cpp conftest
     exit 1
@@ -482,14 +513,34 @@ if [ "$ENABLE_TESTS" = "yes" ]; then
             exit 1
         fi
     else
-        # Try common locations
-        for dir in /opt/homebrew/Cellar/googletest/* /usr/local /usr /opt/local; do
-            if [ -f "$dir/include/gtest/gtest.h" ]; then
-                DETECTED_GTEST="$dir"
-                print_success "Found Google Test: $DETECTED_GTEST"
-                break
+        # Try Homebrew prefix first on macOS (handles Apple Silicon, Intel, and custom prefixes)
+        if [ "$HOST_OS" = "Darwin" ] && command -v brew &> /dev/null; then
+            BREW_GTEST=$(brew --prefix googletest 2>/dev/null || true)
+            if [ -n "$BREW_GTEST" ] && [ -f "$BREW_GTEST/include/gtest/gtest.h" ]; then
+                DETECTED_GTEST="$BREW_GTEST"
+                print_success "Found Google Test (Homebrew): $DETECTED_GTEST"
             fi
-        done
+        fi
+
+        # Try common installation prefixes
+        if [ -z "$DETECTED_GTEST" ]; then
+            for dir in /opt/homebrew/opt/googletest /opt/homebrew /usr/local/opt/googletest /usr/local /opt/local /usr; do
+                if [ -f "$dir/include/gtest/gtest.h" ]; then
+                    DETECTED_GTEST="$dir"
+                    print_success "Found Google Test: $DETECTED_GTEST"
+                    break
+                fi
+            done
+        fi
+
+        # Fallback to pkg-config
+        if [ -z "$DETECTED_GTEST" ] && command -v pkg-config &> /dev/null; then
+            PKG_GTEST=$(pkg-config --variable=prefix gtest 2>/dev/null || true)
+            if [ -n "$PKG_GTEST" ] && [ -f "$PKG_GTEST/include/gtest/gtest.h" ]; then
+                DETECTED_GTEST="$PKG_GTEST"
+                print_success "Found Google Test (pkg-config): $DETECTED_GTEST"
+            fi
+        fi
 
         if [ -z "$DETECTED_GTEST" ]; then
             print_warning "Google Test not found"
@@ -503,8 +554,12 @@ if [ "$ENABLE_TESTS" = "yes" ]; then
 fi
 
 # Check sanitizer support
-if [ "$ENABLE_ASAN" = "yes" ] || [ "$ENABLE_LSAN" = "yes" ] || [ "$ENABLE_UBSAN" = "yes" ] || [ "$ENABLE_TSAN" = "yes" ]; then
+if [ "$ENABLE_ASAN" = "yes" ] || [ "$ENABLE_LSAN" = "yes" ] || [ "$ENABLE_MSAN" = "yes" ] || [ "$ENABLE_UBSAN" = "yes" ] || [ "$ENABLE_TSAN" = "yes" ]; then
     print_info "Checking sanitizer support..."
+
+    if [ "$LSAN_AUTO_SKIPPED_MACOS" = "yes" ]; then
+        print_info "LeakSanitizer: skipped (unsupported on macOS Apple Clang)"
+    fi
 
     if [ "$ENABLE_ASAN" = "yes" ]; then
         cat > conftest.cpp << 'EOF'
@@ -548,6 +603,20 @@ EOF
         rm -f conftest.cpp conftest conftest.o
     fi
 
+    if [ "$ENABLE_UBSAN" = "yes" ]; then
+        cat > conftest.cpp << 'EOF'
+int main() { return 0; }
+EOF
+        TEST_CXXFLAGS="$CXXSTD -fsanitize=undefined"
+        if $DETECTED_CXX $TEST_CXXFLAGS conftest.cpp -o conftest 2>/dev/null; then
+            print_success "UBSanitizer: yes"
+        else
+            print_warning "UBSanitizer not supported by this compiler"
+            ENABLE_UBSAN="no"
+        fi
+        rm -f conftest.cpp conftest conftest.o
+    fi
+
     if [ "$ENABLE_TSAN" = "yes" ]; then
         cat > conftest.cpp << 'EOF'
 int main() { return 0; }
@@ -565,6 +634,7 @@ fi
 
 echo ""
 print_info "Configuration summary:"
+echo "  Host OS:              $HOST_OS"
 echo "  Prefix:               $PREFIX"
 echo "  Build type:           $BUILD_TYPE"
 echo "  C++ Compiler:         $DETECTED_CXX"
@@ -590,6 +660,9 @@ echo "  MemorySanitizer:      $ENABLE_MSAN"
 echo "  UBSanitizer:          $ENABLE_UBSAN"
 echo "  ThreadSanitizer:      $ENABLE_TSAN"
 echo "  Code coverage:        $ENABLE_COVERAGE"
+if [ "$IS_CLANG" = "yes" ] && [ -n "$LLVM_COV" ]; then
+echo "  llvm-cov:             $LLVM_COV"
+fi
 echo ""
 
 # Generate config.mk
@@ -605,12 +678,16 @@ cat > config.mk << EOF
 # Generated by configure - do not edit manually
 # To reconfigure, run: ./configure [options]
 
+# Host
+HOST_OS := $HOST_OS
+
 # Installation
 PREFIX := $PREFIX
 
 # Compiler
 CXX := $DETECTED_CXX
 IS_CLANG := $IS_CLANG
+LLVM_COV := $LLVM_COV
 CXXSTD := $CXXSTD
 
 # Build configuration

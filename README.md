@@ -9,7 +9,7 @@ across MLV projects (starting with [slab-pool-allocator](https://github.com/MLV-
 |--------|-----------|-------------|
 | `mlvlib/helper.hpp` | `mlvlib` | Debug flags, `print`/`println` shims, `runtime_assert`, KiB/MiB/GiB literals |
 | `mlvlib/lock_traits.hpp` | `mlvlib` | Lock concepts (`BasicLockable`, `Lockable`), `lock_traits<Lock>`, `assert_lock_held()` |
-| `mlvlib/spinlock.hpp` | `mlvlib` | Hybrid TTAS → backoff → `atomic_flag::wait` lock (`Lockable`) |
+| `mlvlib/spinlock.hpp` | `mlvlib` | Hybrid TTAS + pause/yield + 3-state native futex lock (`Lockable`) |
 | `mlvlib/null_lock.hpp` | `mlvlib` | No-op lock for single-threaded builds (empty in release, debug owner checks) |
 | `mlvlib/lifetimeobserver.hpp` | `mlvlib` | Intrusive weak liveness tracking for async callbacks |
 | `mlvlib/mlvlib.hpp` | — | Umbrella include |
@@ -19,7 +19,7 @@ across MLV projects (starting with [slab-pool-allocator](https://github.com/MLV-
 ```
 mlvlib/                 # public headers (#include "mlvlib/...")
 demos/                  # example programs
-docs/                   # API notes
+docs/                   # API and implementation guides
 docs/deepdive/          # longer design write-ups (SpinLock analysis)
 test/                   # Google Test suite
 ```
@@ -38,14 +38,39 @@ make demo
 ```bash
 make BUILD_TYPE=debug
 make BUILD_TYPE=release
-make BUILD_TYPE=addrsan     # default
+make BUILD_TYPE=addrsan     # default (ASan + UBSan; + LSan on Linux)
 make BUILD_TYPE=threadsan
-make coverage               # release + gcov/llvm-cov summary
+make coverage               # release + gcov / llvm-cov / xcrun llvm-cov summary
 ```
+
+## macOS
+
+Requires Xcode Command Line Tools (15.3+ for C++20 `<format>`) and Google Test
+for the test suite:
+
+```bash
+xcode-select --install
+brew install googletest
+./configure --enable-tests --enable-demo
+make && make test && make demo
+make coverage               # uses xcrun llvm-cov automatically on Apple Clang
+```
+
+- Google Test is auto-detected from Homebrew (`brew --prefix googletest`,
+  `/opt/homebrew/opt/googletest`, `/usr/local/opt/googletest`), MacPorts
+  (`/opt/local`), or `pkg-config`, with `-Wl,-rpath` added automatically for
+  `dyld`.
+- `BUILD_TYPE=addrsan` automatically runs ASan + UBSan and skips LeakSanitizer
+  (unsupported by Apple Clang on macOS). `BUILD_TYPE=threadsan` works out of
+  the box on Apple Silicon and Intel Macs.
+- To build with Homebrew LLVM instead of Apple Clang:
+  `./configure --with-cxx=/opt/homebrew/opt/llvm/bin/clang++` (pairs with the
+  matching `llvm-cov` automatically).
 
 ## Documentation
 
 - [docs/API.md](docs/API.md) — API overview
+- [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) — Internal design, Drepper 3-state futex protocol, and invariants
 - [docs/deepdive/SpinLock_Analysis.md](docs/deepdive/SpinLock_Analysis.md) — SpinLock correctness deep dive
 
 ## License
