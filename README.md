@@ -7,6 +7,7 @@ across MLV projects (starting with [slab-pool-allocator](https://github.com/MLV-
 
 | Header | Namespace | Description |
 |--------|-----------|-------------|
+| `mlvlib/version.hpp` | `mlvlib` | Last-released SemVer macros (`MLVLIB_VERSION_*`); updated by semantic-release |
 | `mlvlib/helper.hpp` | `mlvlib` | Debug flags, `print`/`println` shims, `runtime_assert`, KiB/MiB/GiB literals, cache-line helpers |
 | `mlvlib/lock_traits.hpp` | `mlvlib` | Lock concepts (`BasicLockable`, `Lockable`), `lock_traits<Lock>`, `assert_lock_held()` |
 | `mlvlib/spinlock.hpp` | `mlvlib` | Hybrid TTAS + pause/yield + 3-state native futex lock (`Lockable`) |
@@ -72,6 +73,12 @@ make coverage               # uses xcrun llvm-cov automatically on Apple Clang
 - [docs/API.md](docs/API.md) — API overview
 - [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) — Internal design, Drepper 3-state futex protocol, and invariants
 - [docs/deepdive/SpinLock_Analysis.md](docs/deepdive/SpinLock_Analysis.md) — SpinLock correctness deep dive
+
+## Git / releases
+
+- Prefer **rebase merge** into `main` so each landed commit stays a Conventional Commit. CI runs commitlint on PRs.
+- Canonical SemVer is cut by **semantic-release** on `main` only (GitHub Release + `v*` tag + `mlvlib/version.hpp`). Dev/PR identity: `git describe --tags --match 'v*' --always`.
+- Node / semantic-release / commitlint live in the shared **[MLV-WIP/release-tooling](https://github.com/MLV-WIP/release-tooling)** repo; this project only has thin workflow wrappers and project-specific `scripts/set-version.py`.
 
 ## License
 

@@ -35,6 +35,7 @@
 
 // Umbrella header for the mlvlib utilities package.
 
+#include "version.hpp"
 #include "helper.hpp"
 #include "lock_traits.hpp"
 #include "spinlock.hpp"
