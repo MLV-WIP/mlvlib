@@ -660,7 +660,7 @@ TEST(SpinLockTest, MultiWaiterWakeupChainAndTryLockSteal)
         {
             std::this_thread::yield();
         }
-        // Let waiters spin past Phase 1 and park in Phase 2 (kContended).
+        // Let waiters spin past Phase 1 and Phase 2 and park in Phase 3 (kContended).
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
         lock.unlock();
