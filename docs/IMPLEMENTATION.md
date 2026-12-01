@@ -214,8 +214,11 @@ divergence:
   overhead. Callers storing independent `SpinLock`s per shard or table slot
   should space them with `mlvlib::hardware_destructive_interference_size`
   (exposed as `mlvlib::cache_line_aligned<T>`) — **128 bytes on Apple Silicon**
-  (`hw.cachelinesize = 128`), even when `std::hardware_destructive_interference_size`
-  still reports 64. On M3 Max, `alignas(64)` packs two 4-byte locks per
+  (`hw.cachelinesize = 128`), with a stable **64-byte** constant elsewhere
+  (we deliberately avoid `std::hardware_destructive_interference_size` in the
+  public header: GCC's `-Werror=interference-size` rejects it as ABI-unstable
+  under varying `-mtune`/`-mcpu`, and many libcs still advertise 64 on Apple
+  Silicon anyway). On M3 Max, `alignas(64)` packs two 4-byte locks per
   128-byte cache line and incurs 2.25×–4.09× false sharing on disjoint MT
   (`0.25–0.22 ns/op` at 8T–16T with `alignas(128)` vs `1.02–0.58 ns/op` with
   `alignas(64)`) and 2.17×–2.59× on 8-shard `try_lock()` hopping
@@ -283,8 +286,9 @@ for intrusive liveness checks:
 - `runtime_assert` (debug-only abort with `std::source_location`).
 - Binary size user-defined literals (`_KB`, `_MB`, `_GB`).
 - `hardware_destructive_interference_size` and `cache_line_aligned<T>` for
-  spacing independently contended objects (128 B on Apple Silicon; otherwise
-  the standard interference size or 64 B).
+  spacing independently contended objects (128 B on Apple Silicon; otherwise a
+  stable 64 B — not `std::hardware_destructive_interference_size`, which GCC
+  rejects in public ABIs under `-Werror=interference-size`).
 
 ---
 

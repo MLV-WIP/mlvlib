@@ -26,7 +26,7 @@ repo root, or install prefix `include/`).
 |--------|-------------|
 | `DEBUG_BUILD` / `VERBOSE_DEBUG` | Compile-time flags (`NDEBUG` / `VDEBUG`) |
 | `operator""_KB` / `_MB` / `_GB` | Binary (1024-based) size literals |
-| `hardware_destructive_interference_size` | Cache-line spacing for independently mutated objects (`128` on Apple Silicon, else `std::hardware_destructive_interference_size` or `64`) |
+| `hardware_destructive_interference_size` | Cache-line spacing for independently mutated objects (`128` on Apple Silicon, else stable `64`; avoids `std::hardware_destructive_interference_size` because GCC flags it as ABI-unstable under `-Werror=interference-size`) |
 | `cache_line_aligned<T>` | `alignas(hardware_destructive_interference_size)` wrapper around `T` (use for arrays of locks; keep `SpinLock`/`NullLock` themselves unpadded) |
 | `print` / `println` | C++23 `std::print` when available; else `std::format` shim |
 | `debug_print` / `debug_println` | Macros: no-op (args not evaluated) unless `VDEBUG` and not `NDEBUG`; otherwise forward to typed impls. Call unqualified — not `mlvlib::debug_print(...)` |

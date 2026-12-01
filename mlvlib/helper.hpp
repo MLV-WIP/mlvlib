@@ -39,7 +39,6 @@
 #include <cstddef>
 #include <cstdlib>
 #include <iostream>
-#include <new>
 #include <string>
 #include <utility>
 #include <version>
@@ -85,15 +84,16 @@ namespace mlvlib
     // Minimum spacing that keeps independently mutated objects (especially
     // locks in arrays / per-shard metadata) from false-sharing a cache line.
     //
-    // Apple Silicon L1/L2 lines are 128 bytes, but both Apple libc++ and many
-    // libstdc++ builds still advertise std::hardware_destructive_interference_size
-    // as 64. Prefer the architectural line size on Apple aarch64; otherwise use
-    // the standard constant when available, falling back to 64.
+    // Apple Silicon L1/L2 lines are 128 bytes — use that architectural size on
+    // Apple aarch64. Everywhere else use a stable 64-byte constant.
+    //
+    // Do not reference std::hardware_destructive_interference_size here: GCC
+    // treats it as ABI-unstable under -Winterference-size / -Werror because its
+    // value can change with -mtune/-mcpu (and many libcs still advertise 64 on
+    // Apple Silicon anyway). A fixed public constant keeps the library ABI and
+    // -Werror CI matrix clean.
 #if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
     inline constexpr std::size_t hardware_destructive_interference_size = 128;
-#elif defined(__cpp_lib_hardware_interference_size)
-    inline constexpr std::size_t hardware_destructive_interference_size =
-        std::hardware_destructive_interference_size;
 #else
     inline constexpr std::size_t hardware_destructive_interference_size = 64;
 #endif
