@@ -18,8 +18,8 @@
 // rewrites this block during a release.
 #define MLVLIB_VERSION_MAJOR 1
 #define MLVLIB_VERSION_MINOR 5
-#define MLVLIB_VERSION_PATCH 0
-#define MLVLIB_VERSION_STRING "1.5.0"
+#define MLVLIB_VERSION_PATCH 1
+#define MLVLIB_VERSION_STRING "1.5.1"
 
 namespace mlvlib
 {
