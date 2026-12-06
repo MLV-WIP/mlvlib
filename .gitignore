@@ -11,3 +11,8 @@ compile_commands.json
 *.gcov
 *.gcda
 *.gcno
+
+# Python bytecode (ci/merge-gcov.py unit imports, local runs)
+__pycache__/
+*.py[cod]
+*$py.class
