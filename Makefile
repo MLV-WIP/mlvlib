@@ -23,6 +23,14 @@ ENABLE_UBSAN ?= auto
 ENABLE_TSAN ?= auto
 ENABLE_COVERAGE ?= auto
 
+# clang-tidy compile DB: locked knobs — debug, no sanitizers, no coverage.
+# override so a stale config.mk BUILD_TYPE=release/addrsan cannot leak -fsanitize
+# or coverage into compile_commands.json / tidy.
+ifneq ($(filter tidy compile-commands,$(MAKECMDGOALS)),)
+    override BUILD_TYPE := debug
+    override ENABLE_COVERAGE := no
+endif
+
 # Auto-detect Google Test if not specified (prefer Homebrew active opt links on macOS)
 ifndef GTEST_DIR
     ifneq ($(wildcard /opt/homebrew/opt/googletest/include/gtest/gtest.h),)
@@ -191,8 +199,22 @@ DEMO_LIFETIME_SRC := $(DEMODIR)/demo_lifetime_observer.cpp
 DEMO_LIFETIME_TARGET := demo_lifetime_observer
 DEMO_LIFETIME_DEPFILE := $(OBJDIR)/$(DEMO_LIFETIME_TARGET).d
 
+# Coverage + clang-tidy entry point (gtest-free feature surface).
+TIDY_SURFACE := demo_tidy_surface
+TIDY_SURFACE_SRC := $(DEMODIR)/$(TIDY_SURFACE).cpp
+TIDY_SURFACE_DEPFILE := $(OBJDIR)/$(TIDY_SURFACE).d
+
 # Header dependencies
 HEADERS := $(wildcard $(INCLUDEDIR)/*.hpp)
+
+# clang-tidy (demo_tidy_surface TU; omit tester/gtest + other demos).
+# Regenerates gitignored compile_commands.json — no bear.
+CLANG_TIDY ?= clang-tidy
+TIDY_ARGS ?=
+COMPDB := compile_commands.json
+COMPDB_DIR := $(abspath .)
+TIDY_SRCS := $(TIDY_SURFACE_SRC)
+TIDY_EXTRA_CXXFLAGS :=
 
 # Targets
 TARGETS :=
@@ -202,13 +224,15 @@ endif
 ifeq ($(ENABLE_DEMO),yes)
     TARGETS += $(OBJDIR)/$(DEMO_SKELETON_TARGET)
     TARGETS += $(OBJDIR)/$(DEMO_LIFETIME_TARGET)
+    TARGETS += $(OBJDIR)/$(TIDY_SURFACE)
 endif
 
 # Default target
 .DEFAULT_GOAL := all
 
 # Phony targets
-.PHONY: all clean test demo install uninstall help check-config coverage distclean
+.PHONY: all clean test demo install uninstall help check-config coverage \
+	distclean compile-commands tidy
 
 all: check-config $(TARGETS)
 	$(Q)if [ -n "$(TARGETS)" ]; then \
@@ -254,6 +278,12 @@ $(OBJDIR)/$(DEMO_LIFETIME_TARGET): $(DEMO_LIFETIME_SRC) $(HEADERS) | $(OBJDIR)
 	$(Q)$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 	$(Q)rm -f $(BASEOBJDIR)/$(DEMO_LIFETIME_TARGET)
 	$(Q)ln -s $(OBJDIRNAME)/$(DEMO_LIFETIME_TARGET) $(BASEOBJDIR)/$(DEMO_LIFETIME_TARGET)
+
+$(OBJDIR)/$(TIDY_SURFACE): $(TIDY_SURFACE_SRC) $(HEADERS) | $(OBJDIR)
+	$(ECHO) "  CXX     $@"
+	$(Q)$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
+	$(Q)rm -f $(BASEOBJDIR)/$(TIDY_SURFACE)
+	$(Q)ln -s $(OBJDIRNAME)/$(TIDY_SURFACE) $(BASEOBJDIR)/$(TIDY_SURFACE)
 
 # Run tests
 test: $(OBJDIR)/$(TESTER_TARGET)
@@ -302,10 +332,12 @@ else
 	@echo "Coverage disabled (ENABLE_COVERAGE=$(ENABLE_COVERAGE); use --enable-coverage or BUILD_TYPE=release)"
 endif
 
-# Run demo (LifetimeObserver is the primary example)
-demo: $(OBJDIR)/$(DEMO_LIFETIME_TARGET)
+# Run demos (LifetimeObserver is the primary example; tidy surface is gtest-free)
+demo: $(OBJDIR)/$(DEMO_LIFETIME_TARGET) $(OBJDIR)/$(TIDY_SURFACE)
 	$(ECHO) "  RUN     $(DEMO_LIFETIME_TARGET)"
 	$(Q)$(OBJDIR)/$(DEMO_LIFETIME_TARGET)
+	$(ECHO) "  RUN     $(TIDY_SURFACE)"
+	$(Q)$(OBJDIR)/$(TIDY_SURFACE)
 
 # Install (header-only library)
 install:
@@ -336,12 +368,38 @@ uninstall:
 	$(Q)rm -rf $(PREFIX)/share/doc/mlvlib
 	$(ECHO) "Uninstallation complete!"
 
+# Makefile-written compilation database for clang-tidy (demo_tidy_surface).
+# Always regenerates; never commit. BUILD_TYPE=debug, ENABLE_COVERAGE=no forced above.
+# Flags go after -- so the shell splits them like a real compile recipe (avoids
+# double-quoting + shlex.split eating escapes in USER_CXXFLAGS).
+compile-commands:
+	$(ECHO) "  COMPDB  $(COMPDB) ($(BUILD_TYPE), coverage=$(ENABLE_COVERAGE))"
+	$(Q)command -v python3 >/dev/null 2>&1 || { \
+		echo "python3 required to write $(COMPDB)"; \
+		exit 1; \
+	}
+	$(Q)COMPDB="$(COMPDB)" COMPDB_DIR="$(COMPDB_DIR)" TIDY_SRC="$(TIDY_SRCS)" \
+		python3 ci/write-compile-commands.py -- \
+		$(CXX) $(CXXFLAGS) $(TIDY_EXTRA_CXXFLAGS) -c $(TIDY_SRCS)
+
+# clang-tidy over demo_tidy_surface (mlvlib headers via HeaderFilterRegex).
+tidy: compile-commands
+	$(ECHO) "  TIDY    $(CLANG_TIDY) ($(BUILD_TYPE))"
+	$(Q)command -v $(CLANG_TIDY) >/dev/null 2>&1 || { \
+		echo "clang-tidy not found (install clang-tidy, or set CLANG_TIDY=...)."; \
+		exit 1; \
+	}
+	$(Q)$(CLANG_TIDY) --version
+	$(Q)$(CLANG_TIDY) -p "$(COMPDB_DIR)" $(TIDY_ARGS) $(TIDY_SRCS)
+
 # Clean build artifacts
 clean:
 	$(ECHO) "  CLEAN   $(OBJDIR)"
-	$(Q)rm -f $(OBJDIR)/$(TESTER_TARGET) $(OBJDIR)/$(DEMO_SKELETON_TARGET) $(OBJDIR)/$(DEMO_LIFETIME_TARGET)
+	$(Q)rm -f $(OBJDIR)/$(TESTER_TARGET) $(OBJDIR)/$(DEMO_SKELETON_TARGET) \
+		$(OBJDIR)/$(DEMO_LIFETIME_TARGET) $(OBJDIR)/$(TIDY_SURFACE)
 	$(Q)rm -f $(OBJDIR)/*.o $(OBJDIR)/*.d $(OBJDIR)/*.gcda $(OBJDIR)/*.gcno $(OBJDIR)/*.gcov
-	$(Q)rm -f $(BASEOBJDIR)/$(TESTER_TARGET) $(BASEOBJDIR)/$(DEMO_SKELETON_TARGET) $(BASEOBJDIR)/$(DEMO_LIFETIME_TARGET)
+	$(Q)rm -f $(BASEOBJDIR)/$(TESTER_TARGET) $(BASEOBJDIR)/$(DEMO_SKELETON_TARGET) \
+		$(BASEOBJDIR)/$(DEMO_LIFETIME_TARGET) $(BASEOBJDIR)/$(TIDY_SURFACE)
 	$(Q)rm -f *.gcov *.gcda *.gcno
 	$(ECHO) "Clean complete!"
 
@@ -364,7 +422,9 @@ help:
 	@echo "  make all               - Same as 'make'"
 	@echo "  make test              - Run test suite"
 	@echo "  make coverage          - Run tests and print gcov summary (release default)"
-	@echo "  make demo              - Run demo program"
+	@echo "  make demo              - Run demo programs (LifetimeObserver + tidy surface)"
+	@echo "  make compile-commands  - Write gitignored compile_commands.json (debug, no san/coverage)"
+	@echo "  make tidy              - Regenerate compile DB + clang-tidy on demo_tidy_surface"
 	@echo "  make clean             - Remove build artifacts"
 	@echo "  make distclean         - Remove all generated files"
 	@echo ""
@@ -392,3 +452,4 @@ help:
 -include $(TESTER_DEPFILE)
 -include $(DEMO_SKELETON_DEPFILE)
 -include $(DEMO_LIFETIME_DEPFILE)
+-include $(TIDY_SURFACE_DEPFILE)

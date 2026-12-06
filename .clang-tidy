@@ -1,0 +1,54 @@
+# clang-tidy policy for mlvlib.
+# Checked in; evolved by PR. compile_commands.json is Makefile-generated and gitignored.
+#
+# TU: demos/demo_tidy_surface.cpp (gtest-free feature surface; no tester).
+# Headers: report diagnostics only under mlvlib/. Main-file findings still
+# appear (clang-tidy always shows the TU). gtest never enters this TU.
+#
+# Reference: spa post-#30 Packages A–C trimmed (nodiscard kept there;
+# skip redundant-access-specifiers + implicit-bool-conversion).
+# Phase G1 baseline: same curated set with measured-noisy checks deferred
+# until Michael reviews the proposed header package (Project store
+# internal/mlvlib-clang-tidy-g1-baseline.md). Re-enable only with an
+# approved fix/NOLINT package — no auto-fixes first.
+#
+# Deferred (measured on mlvlib headers, 14 hits): modernize-use-nodiscard (8),
+# bugprone-unhandled-exception-at-new (2), modernize-use-default-member-init (1),
+# bugprone-unhandled-self-assignment (1), performance-enum-size (1),
+# clang-analyzer-cplusplus.NewDelete (1 FP on LifetimeObserver weak-after-destroy).
+#
+# Still excluded: full modernize-*/readability-* floodgates (trailing-return,
+# magic-numbers, identifier-length, equals-delete, avoid-c-arrays, …).
+Checks: >
+  -*,
+  clang-diagnostic-*,
+  clang-analyzer-*,
+  -clang-analyzer-cplusplus.NewDelete,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-exception-escape,
+  -bugprone-unhandled-self-assignment,
+  -bugprone-unhandled-exception-at-new,
+  modernize-use-nullptr,
+  modernize-use-override,
+  modernize-use-scoped-lock,
+  modernize-use-designated-initializers,
+  modernize-use-auto,
+  readability-misleading-indentation,
+  readability-container-contains,
+  readability-use-std-min-max,
+  readability-math-missing-parentheses,
+  readability-named-parameter,
+  readability-redundant-typename,
+  readability-redundant-inline-specifier,
+  readability-avoid-nested-conditional-operator,
+  readability-use-concise-preprocessor-directives,
+  performance-*,
+  -performance-enum-size
+# exception-escape: demos call println in main; not actionable for headers.
+# HeaderFilterRegex alone scopes diagnostics. Omit ExcludeHeaderFilterRegex —
+# it needs clang-tidy ≥19; host tools may be 18 while clang-builder is LLVM 22.
+HeaderFilterRegex: '(^|/)mlvlib/'
+SystemHeaders: false
+WarningsAsErrors: '*'
+FormatStyle: none

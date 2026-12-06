@@ -44,6 +44,19 @@ make BUILD_TYPE=threadsan
 make coverage               # release + gcov / llvm-cov / xcrun llvm-cov summary
 ```
 
+### Static analysis (clang-tidy)
+
+```bash
+make tidy       # regenerate compile_commands.json + clang-tidy (demo_tidy_surface)
+```
+
+`make tidy` forces **debug**, **no sanitizers**, **no coverage** for the
+Makefile-written `compile_commands.json` (gitignored; no bear). Single TU:
+`demos/demo_tidy_surface.cpp` (gtest-free; avoids parsing Google Test). Policy
+in `.clang-tidy` reports header diagnostics only under `mlvlib/`. CI:
+`.github/workflows/clang-tidy.yml` — single **clang-builder** job on every
+push/PR (`cxxstd=auto`), beside Validation.
+
 ## macOS
 
 Requires Xcode Command Line Tools (15.3+ for C++20 `<format>`) and Google Test
