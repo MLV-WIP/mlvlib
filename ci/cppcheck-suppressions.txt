@@ -1,0 +1,30 @@
+# cppcheck suppressions for intentional / false-positive findings.
+# Wired via Makefile CPPCHECK_ARGS --suppressions-list= (no inline // cppcheck-suppress).
+# Measured under cppcheck 2.13.0 (ubuntu-24.04 / host). Format: errorId:filename[:line]
+# Note: a lone "#" line is rejected (treated as a suppression with no id).
+
+# Intentional lock_traits specialization overrides of lock_traits_base defaults
+# (name / is_thread_safe / is_noop). Same pattern spa suppressed via *:mlvlib/*.
+duplInheritedMember:mlvlib/lock_traits.hpp
+duplInheritedMember:mlvlib/null_lock.hpp
+duplInheritedMember:mlvlib/spinlock.hpp
+
+# Internal ControlBlock(e_refType) ctor; test/demo helpers are single-arg by design.
+noExplicitConstructor:mlvlib/lifetimeobserver.hpp
+noExplicitConstructor:test/tester.cpp
+noExplicitConstructor:demos/demo_lifetime_observer.cpp
+
+# Constexpr / trait smoke requires: cppcheck folds the values and flags tautology.
+# (Includes UDL 1_MB check — cppcheck does not model operator""_MB correctly.)
+knownConditionTrueFalse:demos/demo_tidy_surface.cpp
+knownConditionTrueFalse:test/tester.cpp
+
+# Nested unique_lock named ulock in SpinLockTest scopes (shadow is intentional).
+shadowVariable:test/tester.cpp
+
+# Setup unique_lock held at same scope as SpinLock, then unlocked before workers.
+localMutex:test/tester.cpp
+
+# LifetimeObserverTest.SelfAssignment: alias = obj1 intentionally exercises
+# operator='s this == &other early return (alias and obj1 are the same object).
+selfAssignment:test/tester.cpp:950

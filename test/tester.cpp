@@ -926,7 +926,6 @@ TEST(LifetimeObserverTest, CopySemantics)
     }
 }
 
-/*
 TEST(LifetimeObserverTest, SelfAssignment)
 {
     class TestObject: public LifetimeObserver
@@ -936,16 +935,27 @@ TEST(LifetimeObserverTest, SelfAssignment)
         ~TestObject() = default;
     };
 
-    {
-        TestObject obj1;
-        EXPECT_EQ(obj1.getCount(TestObject::e_refType::owner), 1);
-        EXPECT_EQ(obj1.getCount(TestObject::e_refType::observer), 0);
+    TestObject obj1;
+    LifetimeObserver observer(obj1.getObserver());
+    EXPECT_TRUE(obj1.isAlive());
+    EXPECT_TRUE(observer.isAlive());
+    EXPECT_EQ(obj1.getCount(TestObject::e_refType::owner), 1);
+    EXPECT_EQ(obj1.getCount(TestObject::e_refType::observer), 1);
+    EXPECT_EQ(observer.getCount(TestObject::e_refType::owner), 1);
+    EXPECT_EQ(observer.getCount(TestObject::e_refType::observer), 1);
 
-        obj1 = obj1; // self-assignment
-        EXPECT_TRUE(obj1.isAlive());
-    }
+    // Alias avoids a direct self-assignment diagnostic while still exercising
+    // the this == &other early return in operator=.
+    TestObject& alias = obj1;
+    alias = obj1;
+
+    EXPECT_TRUE(obj1.isAlive());
+    EXPECT_TRUE(observer.isAlive());
+    EXPECT_EQ(obj1.getCount(TestObject::e_refType::owner), 1);
+    EXPECT_EQ(obj1.getCount(TestObject::e_refType::observer), 1);
+    EXPECT_EQ(observer.getCount(TestObject::e_refType::owner), 1);
+    EXPECT_EQ(observer.getCount(TestObject::e_refType::observer), 1);
 }
-*/
 
 // Single-threaded / same-strand callback: destroy and use never overlap, so
 // isAlive()-then-use needs no mutex (e.g. Asio on one event thread).

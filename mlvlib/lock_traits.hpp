@@ -47,7 +47,7 @@
 // NDEBUG). MSVC ignores standard [[no_unique_address]] and requires the
 // vendor-prefixed spelling.
 #ifndef MLVLIB_NO_UNIQUE_ADDRESS
-#  if defined(_MSC_VER)
+#  ifdef _MSC_VER
 #    define MLVLIB_NO_UNIQUE_ADDRESS [[msvc::no_unique_address]]
 #  else
 #    define MLVLIB_NO_UNIQUE_ADDRESS [[no_unique_address]]

@@ -23,6 +23,30 @@ ENABLE_UBSAN ?= auto
 ENABLE_TSAN ?= auto
 ENABLE_COVERAGE ?= auto
 
+# tidy/compile-commands lock debug/no-coverage; coverage forces the opposite.
+# Combining them (e.g. `make tidy coverage`) lets the later override win and
+# poisons compile_commands.json — reject so the gates stay isolated.
+ifneq ($(filter tidy compile-commands,$(MAKECMDGOALS)),)
+ifneq ($(filter coverage,$(MAKECMDGOALS)),)
+    $(error Do not combine tidy/compile-commands with coverage; run them as separate make invocations)
+endif
+endif
+
+# clang-tidy compile DB: locked knobs — debug, no sanitizers, no coverage.
+# override so a stale config.mk BUILD_TYPE=release/addrsan cannot leak -fsanitize
+# or coverage into compile_commands.json / tidy.
+ifneq ($(filter tidy compile-commands,$(MAKECMDGOALS)),)
+    override BUILD_TYPE := debug
+    override ENABLE_COVERAGE := no
+endif
+
+# Explicit coverage gate: dedicated obj/coverage tree (debug flags + gcov).
+# Keeps obj/release and obj/debug free of coverage instrumentation.
+ifneq ($(filter coverage,$(MAKECMDGOALS)),)
+    override BUILD_TYPE := coverage
+    override ENABLE_COVERAGE := yes
+endif
+
 # Auto-detect Google Test if not specified (prefer Homebrew active opt links on macOS)
 ifndef GTEST_DIR
     ifneq ($(wildcard /opt/homebrew/opt/googletest/include/gtest/gtest.h),)
@@ -86,6 +110,13 @@ ifeq ($(BUILD_TYPE),debug)
     CXXFLAGS += -DDEBUG -O0 -g -fno-omit-frame-pointer
     LDFLAGS += -g
     OBJDIRNAME := debug
+else ifeq ($(BUILD_TYPE),coverage)
+    # Same codegen knobs as debug (includes DEBUG paths) but a separate
+    # object tree so coverage never contaminates obj/debug or obj/release.
+    CXXFLAGS += -DDEBUG -O0 -g -fno-omit-frame-pointer
+    LDFLAGS += -g
+    OBJDIRNAME := coverage
+    ENABLE_COVERAGE := yes
 else ifeq ($(BUILD_TYPE),release)
     CXXFLAGS += -DNDEBUG -O3
     LDFLAGS += -O3
@@ -153,12 +184,10 @@ else ifeq ($(BUILD_TYPE),threadsan)
     endif
 endif
 
-# Coverage: release promotes auto → yes (matches configure). Other build types
-# need an explicit ENABLE_COVERAGE=yes.
-ifeq ($(BUILD_TYPE),release)
-    ifeq ($(ENABLE_COVERAGE),auto)
-        ENABLE_COVERAGE := yes
-    endif
+# Coverage: off unless ENABLE_COVERAGE=yes (or `make coverage`, which forces it).
+# Release no longer auto-enables coverage — keeps optimized builds fair/fast.
+ifeq ($(ENABLE_COVERAGE),auto)
+    ENABLE_COVERAGE := no
 endif
 ifeq ($(ENABLE_COVERAGE),yes)
     CXXFLAGS += --coverage -fprofile-arcs -ftest-coverage
@@ -191,8 +220,38 @@ DEMO_LIFETIME_SRC := $(DEMODIR)/demo_lifetime_observer.cpp
 DEMO_LIFETIME_TARGET := demo_lifetime_observer
 DEMO_LIFETIME_DEPFILE := $(OBJDIR)/$(DEMO_LIFETIME_TARGET).d
 
+# Coverage + clang-tidy entry point (gtest-free feature surface).
+TIDY_SURFACE := demo_tidy_surface
+TIDY_SURFACE_SRC := $(DEMODIR)/$(TIDY_SURFACE).cpp
+TIDY_SURFACE_DEPFILE := $(OBJDIR)/$(TIDY_SURFACE).d
+
 # Header dependencies
 HEADERS := $(wildcard $(INCLUDEDIR)/*.hpp)
+
+# clang-tidy (demo_tidy_surface TU; omit tester/gtest + other demos).
+# Regenerates gitignored compile_commands.json — no bear.
+CLANG_TIDY ?= clang-tidy
+TIDY_ARGS ?=
+COMPDB := compile_commands.json
+COMPDB_DIR := $(abspath .)
+TIDY_SRCS := $(TIDY_SURFACE_SRC)
+TIDY_EXTRA_CXXFLAGS :=
+
+# Static analysis (cppcheck). Overridable for local experiments; CI uses defaults.
+CPPCHECK ?= cppcheck
+CPPCHECK_ENABLE ?= warning,style,performance,portability
+# Explicit header globs: cppcheck does not always recurse into *.hpp via dirs alone.
+CPPCHECK_SUPPRESSIONS ?= ci/cppcheck-suppressions.txt
+# -I roots match compile INCLUDES (-I. -Imlvlib). --library=googletest teaches
+# TEST()/ASSERT_* macros (avoids syntaxError on gtest headers).
+# --max-configs=16: raise the default 12 enough to cut toomanyconfigs noise on
+# our ifdef surface without --force (which explodes config combinatorial cost).
+CPPCHECK_ARGS ?= --enable=$(CPPCHECK_ENABLE) --error-exitcode=1 \
+	--max-configs=16 \
+	--library=googletest \
+	--suppressions-list=$(CPPCHECK_SUPPRESSIONS) \
+	-I. -I$(INCLUDEDIR) -i build \
+	mlvlib/*.hpp test/ demos/
 
 # Targets
 TARGETS :=
@@ -202,13 +261,15 @@ endif
 ifeq ($(ENABLE_DEMO),yes)
     TARGETS += $(OBJDIR)/$(DEMO_SKELETON_TARGET)
     TARGETS += $(OBJDIR)/$(DEMO_LIFETIME_TARGET)
+    TARGETS += $(OBJDIR)/$(TIDY_SURFACE)
 endif
 
 # Default target
 .DEFAULT_GOAL := all
 
 # Phony targets
-.PHONY: all clean test demo install uninstall help check-config coverage distclean
+.PHONY: all clean test demo install uninstall help check-config coverage \
+	distclean compile-commands tidy cppcheck
 
 all: check-config $(TARGETS)
 	$(Q)if [ -n "$(TARGETS)" ]; then \
@@ -255,6 +316,12 @@ $(OBJDIR)/$(DEMO_LIFETIME_TARGET): $(DEMO_LIFETIME_SRC) $(HEADERS) | $(OBJDIR)
 	$(Q)rm -f $(BASEOBJDIR)/$(DEMO_LIFETIME_TARGET)
 	$(Q)ln -s $(OBJDIRNAME)/$(DEMO_LIFETIME_TARGET) $(BASEOBJDIR)/$(DEMO_LIFETIME_TARGET)
 
+$(OBJDIR)/$(TIDY_SURFACE): $(TIDY_SURFACE_SRC) $(HEADERS) | $(OBJDIR)
+	$(ECHO) "  CXX     $@"
+	$(Q)$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
+	$(Q)rm -f $(BASEOBJDIR)/$(TIDY_SURFACE)
+	$(Q)ln -s $(OBJDIRNAME)/$(TIDY_SURFACE) $(BASEOBJDIR)/$(TIDY_SURFACE)
+
 # Run tests
 test: $(OBJDIR)/$(TESTER_TARGET)
 # Fresh counters for this run (avoids merge with older .gcda after edits).
@@ -264,48 +331,39 @@ endif
 	$(ECHO) "  RUN     $(TESTER_TARGET)"
 	$(Q)$(OBJDIR)/$(TESTER_TARGET)
 
-# Coverage summary (ENABLE_COVERAGE=yes). Clang → llvm-cov (or xcrun llvm-cov on macOS); GCC → gcov.
-coverage: test
-ifeq ($(ENABLE_COVERAGE),yes)
-	$(ECHO) "  COVERAGE $(OBJDIR)"
-	$(Q)set -e; \
-	is_clang="$(IS_CLANG)"; \
+# Explicit coverage gate: BUILD_TYPE=coverage → obj/coverage (debug + gcov).
+# Runs tester and demo_tidy_surface, then merges per-binary gcov into one
+# mlvlib/ summary (ci/merge-gcov.py). Prefer gcovr if installed:
+#   gcovr -r . --filter 'mlvlib/' --object-directory=$(OBJDIR)
+coverage: $(OBJDIR)/$(TESTER_TARGET) $(OBJDIR)/$(TIDY_SURFACE)
+	$(ECHO) "  COVERAGE $(OBJDIR) (tester + $(TIDY_SURFACE))"
+	$(Q)rm -f $(OBJDIR)/*.gcda $(OBJDIR)/*.gcov
+	$(Q)rm -rf $(OBJDIR)/_gcov_merge
+	$(ECHO) "  RUN     $(TESTER_TARGET)"
+	$(Q)$(OBJDIR)/$(TESTER_TARGET)
+	$(ECHO) "  RUN     $(TIDY_SURFACE)"
+	$(Q)$(OBJDIR)/$(TIDY_SURFACE)
+	$(Q)command -v python3 >/dev/null 2>&1 || { \
+		echo "python3 required for coverage merge (ci/merge-gcov.py)"; \
+		exit 1; \
+	}
+	$(Q)is_clang="$(IS_CLANG)"; \
 	if [ "$$is_clang" != "yes" ] && $(CXX) --version 2>/dev/null | grep -qi clang; then \
 		is_clang=yes; \
 	fi; \
-	stem="$(TESTER_TARGET)-$(TESTER_TARGET)"; \
-	if [ ! -f "$(OBJDIR)/$$stem.gcda" ]; then stem="$(TESTER_TARGET)"; fi; \
-	if [ ! -f "$(OBJDIR)/$$stem.gcda" ]; then \
-		echo "No coverage data in $(OBJDIR) — rebuild with ENABLE_COVERAGE=yes"; \
-		exit 1; \
-	fi; \
-	rm -f "$(OBJDIR)"/*.gcov; \
-	cd $(OBJDIR); \
-	if [ "$$is_clang" = "yes" ]; then \
-		llvm_cov="$(LLVM_COV)"; \
-		if [ -n "$$llvm_cov" ] && [ -x "$$llvm_cov" ]; then \
-			"$$llvm_cov" gcov -o . "$$stem"; \
-		elif command -v llvm-cov >/dev/null 2>&1; then \
-			llvm-cov gcov -o . "$$stem"; \
-		elif command -v xcrun >/dev/null 2>&1 && xcrun --find llvm-cov >/dev/null 2>&1; then \
-			xcrun llvm-cov gcov -o . "$$stem"; \
-		else \
-			echo "llvm-cov not found (install Xcode Command Line Tools or LLVM)"; \
-			exit 1; \
-		fi; \
-	else \
-		gcov -o . "$$stem"; \
-	fi 2>&1 | awk '/^File '\''(.*\/)?(mlvlib|test)\//{show=1; print; next} \
-		show && /Lines executed/{print; show=0}' || true; \
-	echo "Coverage notes under $(OBJDIR)/*.gcov"
-else
-	@echo "Coverage disabled (ENABLE_COVERAGE=$(ENABLE_COVERAGE); use --enable-coverage or BUILD_TYPE=release)"
-endif
+	OBJDIR="$(OBJDIR)" STEMS="$(TESTER_TARGET) $(TIDY_SURFACE)" \
+		ROOT="$(abspath .)" IS_CLANG="$$is_clang" FILTER="mlvlib/" \
+		LLVM_COV="$(LLVM_COV)" \
+		OUT_TXT="$(OBJDIR)/coverage-summary.txt" \
+		OUT_MD="$(OBJDIR)/coverage-summary.md" \
+		python3 -u ci/merge-gcov.py
 
-# Run demo (LifetimeObserver is the primary example)
-demo: $(OBJDIR)/$(DEMO_LIFETIME_TARGET)
+# Run demos (LifetimeObserver is the primary example; tidy surface is gtest-free)
+demo: $(OBJDIR)/$(DEMO_LIFETIME_TARGET) $(OBJDIR)/$(TIDY_SURFACE)
 	$(ECHO) "  RUN     $(DEMO_LIFETIME_TARGET)"
 	$(Q)$(OBJDIR)/$(DEMO_LIFETIME_TARGET)
+	$(ECHO) "  RUN     $(TIDY_SURFACE)"
+	$(Q)$(OBJDIR)/$(TIDY_SURFACE)
 
 # Install (header-only library)
 install:
@@ -336,12 +394,48 @@ uninstall:
 	$(Q)rm -rf $(PREFIX)/share/doc/mlvlib
 	$(ECHO) "Uninstallation complete!"
 
+# Static analysis via cppcheck (no compile). Same invocation as .github/workflows/cppcheck.yml.
+cppcheck:
+	$(ECHO) "  CPPCHECK $(CPPCHECK)"
+	$(Q)command -v $(CPPCHECK) >/dev/null 2>&1 || { \
+		echo "cppcheck not found (install cppcheck, or set CPPCHECK=...)."; \
+		exit 1; \
+	}
+	$(Q)$(CPPCHECK) --version
+	$(Q)$(CPPCHECK) $(CPPCHECK_ARGS)
+
+# Makefile-written compilation database for clang-tidy (demo_tidy_surface).
+# Always regenerates; never commit. BUILD_TYPE=debug, ENABLE_COVERAGE=no forced above.
+# Flags go after -- so the shell splits them like a real compile recipe (avoids
+# double-quoting + shlex.split eating escapes in USER_CXXFLAGS).
+compile-commands:
+	$(ECHO) "  COMPDB  $(COMPDB) ($(BUILD_TYPE), coverage=$(ENABLE_COVERAGE))"
+	$(Q)command -v python3 >/dev/null 2>&1 || { \
+		echo "python3 required to write $(COMPDB)"; \
+		exit 1; \
+	}
+	$(Q)COMPDB="$(COMPDB)" COMPDB_DIR="$(COMPDB_DIR)" TIDY_SRC="$(TIDY_SRCS)" \
+		python3 ci/write-compile-commands.py -- \
+		$(CXX) $(CXXFLAGS) $(TIDY_EXTRA_CXXFLAGS) -c $(TIDY_SRCS)
+
+# clang-tidy over demo_tidy_surface (mlvlib headers via HeaderFilterRegex).
+tidy: compile-commands
+	$(ECHO) "  TIDY    $(CLANG_TIDY) ($(BUILD_TYPE))"
+	$(Q)command -v $(CLANG_TIDY) >/dev/null 2>&1 || { \
+		echo "clang-tidy not found (install clang-tidy, or set CLANG_TIDY=...)."; \
+		exit 1; \
+	}
+	$(Q)$(CLANG_TIDY) --version
+	$(Q)$(CLANG_TIDY) -p "$(COMPDB_DIR)" $(TIDY_ARGS) $(TIDY_SRCS)
+
 # Clean build artifacts
 clean:
 	$(ECHO) "  CLEAN   $(OBJDIR)"
-	$(Q)rm -f $(OBJDIR)/$(TESTER_TARGET) $(OBJDIR)/$(DEMO_SKELETON_TARGET) $(OBJDIR)/$(DEMO_LIFETIME_TARGET)
+	$(Q)rm -f $(OBJDIR)/$(TESTER_TARGET) $(OBJDIR)/$(DEMO_SKELETON_TARGET) \
+		$(OBJDIR)/$(DEMO_LIFETIME_TARGET) $(OBJDIR)/$(TIDY_SURFACE)
 	$(Q)rm -f $(OBJDIR)/*.o $(OBJDIR)/*.d $(OBJDIR)/*.gcda $(OBJDIR)/*.gcno $(OBJDIR)/*.gcov
-	$(Q)rm -f $(BASEOBJDIR)/$(TESTER_TARGET) $(BASEOBJDIR)/$(DEMO_SKELETON_TARGET) $(BASEOBJDIR)/$(DEMO_LIFETIME_TARGET)
+	$(Q)rm -f $(BASEOBJDIR)/$(TESTER_TARGET) $(BASEOBJDIR)/$(DEMO_SKELETON_TARGET) \
+		$(BASEOBJDIR)/$(DEMO_LIFETIME_TARGET) $(BASEOBJDIR)/$(TIDY_SURFACE)
 	$(Q)rm -f *.gcov *.gcda *.gcno
 	$(ECHO) "Clean complete!"
 
@@ -363,8 +457,11 @@ help:
 	@echo "  make                   - Build all enabled targets"
 	@echo "  make all               - Same as 'make'"
 	@echo "  make test              - Run test suite"
-	@echo "  make coverage          - Run tests and print gcov summary (release default)"
-	@echo "  make demo              - Run demo program"
+	@echo "  make coverage          - obj/coverage (debug+gcov): tester + demo_tidy_surface, merge report"
+	@echo "  make demo              - Run demo programs (LifetimeObserver + tidy surface)"
+	@echo "  make compile-commands  - Write gitignored compile_commands.json (debug, no san/coverage)"
+	@echo "  make tidy              - Regenerate compile DB + clang-tidy on demo_tidy_surface"
+	@echo "  make cppcheck          - Run cppcheck on headers, tests, demos"
 	@echo "  make clean             - Remove build artifacts"
 	@echo "  make distclean         - Remove all generated files"
 	@echo ""
@@ -375,6 +472,7 @@ help:
 	@echo "Build type selection (without configure):"
 	@echo "  make BUILD_TYPE=debug"
 	@echo "  make BUILD_TYPE=release"
+	@echo "  make BUILD_TYPE=coverage   # debug flags + gcov into obj/coverage (also: make coverage)"
 	@echo "  make BUILD_TYPE=addrsan    # AddressSanitizer + LSan + UBSan (default), implies debug"
 	@echo "  make BUILD_TYPE=memsan     # MemorySanitizer + UBSan, implies debug"
 	@echo "  make BUILD_TYPE=threadsan  # ThreadSanitizer (UBSan opt-in), implies debug"
@@ -392,3 +490,4 @@ help:
 -include $(TESTER_DEPFILE)
 -include $(DEMO_SKELETON_DEPFILE)
 -include $(DEMO_LIFETIME_DEPFILE)
+-include $(TIDY_SURFACE_DEPFILE)

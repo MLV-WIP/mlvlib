@@ -3,3 +3,11 @@ obj/
 tester
 tmp/
 config.mk
+
+# clang-tidy compilation database (Makefile-written; host-specific — never commit).
+compile_commands.json
+
+# gcov intermediates (make coverage / ci/merge-gcov.py)
+*.gcov
+*.gcda
+*.gcno
