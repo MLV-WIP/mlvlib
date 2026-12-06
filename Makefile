@@ -31,6 +31,13 @@ ifneq ($(filter tidy compile-commands,$(MAKECMDGOALS)),)
     override ENABLE_COVERAGE := no
 endif
 
+# Explicit coverage gate: dedicated obj/coverage tree (debug flags + gcov).
+# Keeps obj/release and obj/debug free of coverage instrumentation.
+ifneq ($(filter coverage,$(MAKECMDGOALS)),)
+    override BUILD_TYPE := coverage
+    override ENABLE_COVERAGE := yes
+endif
+
 # Auto-detect Google Test if not specified (prefer Homebrew active opt links on macOS)
 ifndef GTEST_DIR
     ifneq ($(wildcard /opt/homebrew/opt/googletest/include/gtest/gtest.h),)
@@ -94,6 +101,13 @@ ifeq ($(BUILD_TYPE),debug)
     CXXFLAGS += -DDEBUG -O0 -g -fno-omit-frame-pointer
     LDFLAGS += -g
     OBJDIRNAME := debug
+else ifeq ($(BUILD_TYPE),coverage)
+    # Same codegen knobs as debug (includes DEBUG paths) but a separate
+    # object tree so coverage never contaminates obj/debug or obj/release.
+    CXXFLAGS += -DDEBUG -O0 -g -fno-omit-frame-pointer
+    LDFLAGS += -g
+    OBJDIRNAME := coverage
+    ENABLE_COVERAGE := yes
 else ifeq ($(BUILD_TYPE),release)
     CXXFLAGS += -DNDEBUG -O3
     LDFLAGS += -O3
@@ -161,12 +175,10 @@ else ifeq ($(BUILD_TYPE),threadsan)
     endif
 endif
 
-# Coverage: release promotes auto → yes (matches configure). Other build types
-# need an explicit ENABLE_COVERAGE=yes.
-ifeq ($(BUILD_TYPE),release)
-    ifeq ($(ENABLE_COVERAGE),auto)
-        ENABLE_COVERAGE := yes
-    endif
+# Coverage: off unless ENABLE_COVERAGE=yes (or `make coverage`, which forces it).
+# Release no longer auto-enables coverage — keeps optimized builds fair/fast.
+ifeq ($(ENABLE_COVERAGE),auto)
+    ENABLE_COVERAGE := no
 endif
 ifeq ($(ENABLE_COVERAGE),yes)
     CXXFLAGS += --coverage -fprofile-arcs -ftest-coverage
@@ -294,43 +306,31 @@ endif
 	$(ECHO) "  RUN     $(TESTER_TARGET)"
 	$(Q)$(OBJDIR)/$(TESTER_TARGET)
 
-# Coverage summary (ENABLE_COVERAGE=yes). Clang → llvm-cov (or xcrun llvm-cov on macOS); GCC → gcov.
-coverage: test
-ifeq ($(ENABLE_COVERAGE),yes)
-	$(ECHO) "  COVERAGE $(OBJDIR)"
-	$(Q)set -e; \
-	is_clang="$(IS_CLANG)"; \
+# Explicit coverage gate: BUILD_TYPE=coverage → obj/coverage (debug + gcov).
+# Runs tester and demo_tidy_surface, then merges per-binary gcov into one
+# mlvlib/ summary (ci/merge-gcov.py). Prefer gcovr if installed:
+#   gcovr -r . --filter 'mlvlib/' --object-directory=$(OBJDIR)
+coverage: $(OBJDIR)/$(TESTER_TARGET) $(OBJDIR)/$(TIDY_SURFACE)
+	$(ECHO) "  COVERAGE $(OBJDIR) (tester + $(TIDY_SURFACE))"
+	$(Q)rm -f $(OBJDIR)/*.gcda $(OBJDIR)/*.gcov
+	$(Q)rm -rf $(OBJDIR)/_gcov_merge
+	$(ECHO) "  RUN     $(TESTER_TARGET)"
+	$(Q)$(OBJDIR)/$(TESTER_TARGET)
+	$(ECHO) "  RUN     $(TIDY_SURFACE)"
+	$(Q)$(OBJDIR)/$(TIDY_SURFACE)
+	$(Q)command -v python3 >/dev/null 2>&1 || { \
+		echo "python3 required for coverage merge (ci/merge-gcov.py)"; \
+		exit 1; \
+	}
+	$(Q)is_clang="$(IS_CLANG)"; \
 	if [ "$$is_clang" != "yes" ] && $(CXX) --version 2>/dev/null | grep -qi clang; then \
 		is_clang=yes; \
 	fi; \
-	stem="$(TESTER_TARGET)-$(TESTER_TARGET)"; \
-	if [ ! -f "$(OBJDIR)/$$stem.gcda" ]; then stem="$(TESTER_TARGET)"; fi; \
-	if [ ! -f "$(OBJDIR)/$$stem.gcda" ]; then \
-		echo "No coverage data in $(OBJDIR) — rebuild with ENABLE_COVERAGE=yes"; \
-		exit 1; \
-	fi; \
-	rm -f "$(OBJDIR)"/*.gcov; \
-	cd $(OBJDIR); \
-	if [ "$$is_clang" = "yes" ]; then \
-		llvm_cov="$(LLVM_COV)"; \
-		if [ -n "$$llvm_cov" ] && [ -x "$$llvm_cov" ]; then \
-			"$$llvm_cov" gcov -o . "$$stem"; \
-		elif command -v llvm-cov >/dev/null 2>&1; then \
-			llvm-cov gcov -o . "$$stem"; \
-		elif command -v xcrun >/dev/null 2>&1 && xcrun --find llvm-cov >/dev/null 2>&1; then \
-			xcrun llvm-cov gcov -o . "$$stem"; \
-		else \
-			echo "llvm-cov not found (install Xcode Command Line Tools or LLVM)"; \
-			exit 1; \
-		fi; \
-	else \
-		gcov -o . "$$stem"; \
-	fi 2>&1 | awk '/^File '\''(.*\/)?(mlvlib|test)\//{show=1; print; next} \
-		show && /Lines executed/{print; show=0}' || true; \
-	echo "Coverage notes under $(OBJDIR)/*.gcov"
-else
-	@echo "Coverage disabled (ENABLE_COVERAGE=$(ENABLE_COVERAGE); use --enable-coverage or BUILD_TYPE=release)"
-endif
+	OBJDIR="$(OBJDIR)" STEMS="$(TESTER_TARGET) $(TIDY_SURFACE)" \
+		ROOT="$(abspath .)" IS_CLANG="$$is_clang" FILTER="mlvlib/" \
+		OUT_TXT="$(OBJDIR)/coverage-summary.txt" \
+		OUT_MD="$(OBJDIR)/coverage-summary.md" \
+		python3 -u ci/merge-gcov.py
 
 # Run demos (LifetimeObserver is the primary example; tidy surface is gtest-free)
 demo: $(OBJDIR)/$(DEMO_LIFETIME_TARGET) $(OBJDIR)/$(TIDY_SURFACE)
@@ -421,7 +421,7 @@ help:
 	@echo "  make                   - Build all enabled targets"
 	@echo "  make all               - Same as 'make'"
 	@echo "  make test              - Run test suite"
-	@echo "  make coverage          - Run tests and print gcov summary (release default)"
+	@echo "  make coverage          - obj/coverage (debug+gcov): tester + demo_tidy_surface, merge report"
 	@echo "  make demo              - Run demo programs (LifetimeObserver + tidy surface)"
 	@echo "  make compile-commands  - Write gitignored compile_commands.json (debug, no san/coverage)"
 	@echo "  make tidy              - Regenerate compile DB + clang-tidy on demo_tidy_surface"
@@ -435,6 +435,7 @@ help:
 	@echo "Build type selection (without configure):"
 	@echo "  make BUILD_TYPE=debug"
 	@echo "  make BUILD_TYPE=release"
+	@echo "  make BUILD_TYPE=coverage   # debug flags + gcov into obj/coverage (also: make coverage)"
 	@echo "  make BUILD_TYPE=addrsan    # AddressSanitizer + LSan + UBSan (default), implies debug"
 	@echo "  make BUILD_TYPE=memsan     # MemorySanitizer + UBSan, implies debug"
 	@echo "  make BUILD_TYPE=threadsan  # ThreadSanitizer (UBSan opt-in), implies debug"
