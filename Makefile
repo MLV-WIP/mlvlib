@@ -23,6 +23,15 @@ ENABLE_UBSAN ?= auto
 ENABLE_TSAN ?= auto
 ENABLE_COVERAGE ?= auto
 
+# tidy/compile-commands lock debug/no-coverage; coverage forces the opposite.
+# Combining them (e.g. `make tidy coverage`) lets the later override win and
+# poisons compile_commands.json — reject so the gates stay isolated.
+ifneq ($(filter tidy compile-commands,$(MAKECMDGOALS)),)
+ifneq ($(filter coverage,$(MAKECMDGOALS)),)
+    $(error Do not combine tidy/compile-commands with coverage; run them as separate make invocations)
+endif
+endif
+
 # clang-tidy compile DB: locked knobs — debug, no sanitizers, no coverage.
 # override so a stale config.mk BUILD_TYPE=release/addrsan cannot leak -fsanitize
 # or coverage into compile_commands.json / tidy.
