@@ -228,6 +228,19 @@ COMPDB_DIR := $(abspath .)
 TIDY_SRCS := $(TIDY_SURFACE_SRC)
 TIDY_EXTRA_CXXFLAGS :=
 
+# Static analysis (cppcheck). Overridable for local experiments; CI uses defaults.
+CPPCHECK ?= cppcheck
+CPPCHECK_ENABLE ?= warning,style,performance,portability
+# Explicit header globs: cppcheck does not always recurse into *.hpp via dirs alone.
+CPPCHECK_SUPPRESSIONS ?= ci/cppcheck-suppressions.txt
+# -I roots match compile INCLUDES (-I. -Imlvlib). --library=googletest teaches
+# TEST()/ASSERT_* macros (avoids syntaxError on gtest headers).
+CPPCHECK_ARGS ?= --enable=$(CPPCHECK_ENABLE) --error-exitcode=1 \
+	--library=googletest \
+	--suppressions-list=$(CPPCHECK_SUPPRESSIONS) \
+	-I. -I$(INCLUDEDIR) -i build \
+	mlvlib/*.hpp test/ demos/
+
 # Targets
 TARGETS :=
 ifeq ($(ENABLE_TESTS),yes)
@@ -244,7 +257,7 @@ endif
 
 # Phony targets
 .PHONY: all clean test demo install uninstall help check-config coverage \
-	distclean compile-commands tidy
+	distclean compile-commands tidy cppcheck
 
 all: check-config $(TARGETS)
 	$(Q)if [ -n "$(TARGETS)" ]; then \
@@ -368,6 +381,16 @@ uninstall:
 	$(Q)rm -rf $(PREFIX)/share/doc/mlvlib
 	$(ECHO) "Uninstallation complete!"
 
+# Static analysis via cppcheck (no compile). Same invocation as .github/workflows/cppcheck.yml.
+cppcheck:
+	$(ECHO) "  CPPCHECK $(CPPCHECK)"
+	$(Q)command -v $(CPPCHECK) >/dev/null 2>&1 || { \
+		echo "cppcheck not found (install cppcheck, or set CPPCHECK=...)."; \
+		exit 1; \
+	}
+	$(Q)$(CPPCHECK) --version
+	$(Q)$(CPPCHECK) $(CPPCHECK_ARGS)
+
 # Makefile-written compilation database for clang-tidy (demo_tidy_surface).
 # Always regenerates; never commit. BUILD_TYPE=debug, ENABLE_COVERAGE=no forced above.
 # Flags go after -- so the shell splits them like a real compile recipe (avoids
@@ -425,6 +448,7 @@ help:
 	@echo "  make demo              - Run demo programs (LifetimeObserver + tidy surface)"
 	@echo "  make compile-commands  - Write gitignored compile_commands.json (debug, no san/coverage)"
 	@echo "  make tidy              - Regenerate compile DB + clang-tidy on demo_tidy_surface"
+	@echo "  make cppcheck          - Run cppcheck on headers, tests, demos"
 	@echo "  make clean             - Remove build artifacts"
 	@echo "  make distclean         - Remove all generated files"
 	@echo ""
