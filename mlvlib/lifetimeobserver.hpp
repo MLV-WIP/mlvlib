@@ -84,7 +84,7 @@ namespace mlvlib
 class LifetimeObserver
 {
 public: // types
-    enum class e_refType
+    enum class e_refType : std::uint8_t
     {
         owner, // "subject" in observer pattern
         observer
@@ -102,7 +102,7 @@ private: // encapsulated types
         // caller must then delete the ControlBlock.
         bool releaseRef(e_refType ref_type);
 
-        int64_t getCount(e_refType ref_type) const;
+        [[nodiscard]] int64_t getCount(e_refType ref_type) const;
 
         ControlBlock() = default;
         ControlBlock(e_refType ref_type);
@@ -126,7 +126,7 @@ private: // encapsulated types
 
 public: // methods
     // Check if the observed object is still alive
-    bool isAlive() const;
+    [[nodiscard]] bool isAlive() const;
     operator bool() const { return isAlive(); }
 
     // Use getObserver() to obtain an observer object distinct from the
@@ -137,10 +137,10 @@ public: // methods
     // liveness of object A, even after its destruction. B has a separate
     // lifetime from A, and can be safely used to check if A is still
     // alive.
-    LifetimeObserver getObserver() const;
+    [[nodiscard]] LifetimeObserver getObserver() const;
 
     // Useful for diagnostics
-    int64_t getCount(e_refType ref_type) const;
+    [[nodiscard]] int64_t getCount(e_refType ref_type) const;
 
     // Discard old state and copy in new state from other object
     LifetimeObserver& reset(const LifetimeObserver& other,
@@ -266,8 +266,7 @@ inline int64_t LifetimeObserver::getCount(e_refType ref_type) const
 
 // default constructor - creates an owner reference
 inline LifetimeObserver::LifetimeObserver():
-    control_block(new ControlBlock(e_refType::owner)),
-    my_ownership(e_refType::owner)
+    control_block(new ControlBlock(e_refType::owner))
 {
 }
 
@@ -302,6 +301,10 @@ inline LifetimeObserver& LifetimeObserver::operator=(const LifetimeObserver& oth
 {
     // Assumed use-case: creating a new owned copy of an inherited object.
     // If creating an obeserver copy, use getObserver() method instead.
+    if (this == &other)
+    {
+        return *this;
+    }
     return reset(other, e_refType::owner);
 }
 
@@ -340,7 +343,9 @@ inline LifetimeObserver::LifetimeObserver(LifetimeObserver&& other) noexcept:
     my_ownership(other.my_ownership)
 {
     other.my_ownership = e_refType::owner;
-    other.control_block = new ControlBlock(other.my_ownership);
+    // Moved-from must remain a valid owner; allocation failure terminates
+    // under noexcept (no recovery path that preserves the steal).
+    other.control_block = new ControlBlock(other.my_ownership); // NOLINT(bugprone-unhandled-exception-at-new)
 }
 
 // move assignment operator
@@ -356,7 +361,8 @@ inline LifetimeObserver& LifetimeObserver::operator=(LifetimeObserver&& other) n
 
         // Leave other in a valid moved-from state with a fresh owner block
         other.my_ownership = e_refType::owner;
-        other.control_block = new ControlBlock(other.my_ownership);
+        // Same noexcept / terminate-on-OOM contract as the move constructor.
+        other.control_block = new ControlBlock(other.my_ownership); // NOLINT(bugprone-unhandled-exception-at-new)
     }
     return *this;
 }

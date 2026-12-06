@@ -107,8 +107,8 @@ public:
 
 #ifndef NDEBUG
     // Debug-only introspection (TSan-clean via relaxed atomics).
-    bool debug_is_locked() const noexcept;
-    bool debug_is_owned_by_current_thread() const noexcept;
+    [[nodiscard]] bool debug_is_locked() const noexcept;
+    [[nodiscard]] bool debug_is_owned_by_current_thread() const noexcept;
 #endif
 
 private: // constants
