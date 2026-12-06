@@ -49,9 +49,10 @@
 // ThreadSanitizer annotations for custom synchronization primitives
 // These tell TSan about happens-before relationships in our SpinLock.
 // GCC defines __SANITIZE_THREAD__; Clang uses __has_feature(thread_sanitizer).
-#if defined(__SANITIZE_THREAD__)
+#ifdef __SANITIZE_THREAD__
   #define TSAN_ENABLED 1
-#elif defined(__has_feature)
+// #elifdef is C++23; keep #elif defined for C++20 Validation cells.
+#elif defined(__has_feature) // NOLINT(readability-use-concise-preprocessor-directives)
   #if __has_feature(thread_sanitizer)
     #define TSAN_ENABLED 1
   #endif
