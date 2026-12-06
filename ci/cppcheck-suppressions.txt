@@ -24,3 +24,7 @@ shadowVariable:test/tester.cpp
 
 # Setup unique_lock held at same scope as SpinLock, then unlocked before workers.
 localMutex:test/tester.cpp
+
+# LifetimeObserverTest.SelfAssignment: alias = obj1 intentionally exercises
+# operator='s this == &other early return (alias and obj1 are the same object).
+selfAssignment:test/tester.cpp:950

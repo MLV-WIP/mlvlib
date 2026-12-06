@@ -244,7 +244,10 @@ CPPCHECK_ENABLE ?= warning,style,performance,portability
 CPPCHECK_SUPPRESSIONS ?= ci/cppcheck-suppressions.txt
 # -I roots match compile INCLUDES (-I. -Imlvlib). --library=googletest teaches
 # TEST()/ASSERT_* macros (avoids syntaxError on gtest headers).
+# --max-configs=16: raise the default 12 enough to cut toomanyconfigs noise on
+# our ifdef surface without --force (which explodes config combinatorial cost).
 CPPCHECK_ARGS ?= --enable=$(CPPCHECK_ENABLE) --error-exitcode=1 \
+	--max-configs=16 \
 	--library=googletest \
 	--suppressions-list=$(CPPCHECK_SUPPRESSIONS) \
 	-I. -I$(INCLUDEDIR) -i build \
