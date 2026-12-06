@@ -48,8 +48,10 @@ make coverage               # → obj/coverage; runs tester + demo_tidy_surface;
 `make coverage` builds a dedicated **`obj/coverage`** tree (same debug codegen as
 `BUILD_TYPE=debug`, plus gcov — does not touch `obj/release` or `obj/debug`),
 runs **tester** and **demo_tidy_surface**, then merges their gcov data into one
-`mlvlib/` line summary (`ci/merge-gcov.py`). CI (`.github/workflows/coverage.yml`,
-clang-builder) publishes the markdown to the Actions job Summary and a
+`mlvlib/` line summary (`ci/merge-gcov.py`). CI coverage is a **sibling** of
+Validation (`.github/workflows/coverage.yml` on clang-builder) — Validation
+release cells use `--disable-coverage` and do not run `make coverage`. The
+Coverage workflow publishes the markdown to the Actions job Summary and a
 **`coverage-summary`** artifact.
 
 ### Static analysis (clang-tidy / cppcheck)

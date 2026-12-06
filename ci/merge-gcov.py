@@ -16,6 +16,9 @@ Env:
   ROOT     repo root (default: cwd) — gcov must run here so Source: paths resolve
   FILTER   path substring to keep (default: mlvlib/)
   IS_CLANG yes|no (default: auto-detect via llvm-cov)
+  LLVM_COV optional path or command name for llvm-cov (from configure /
+           config.mk). Prefer this over PATH search — Apple Clang often has
+           llvm-cov only via xcrun, which configure records here.
   OUT_TXT  optional path for the plain-text report (also printed to stdout)
   OUT_MD   optional path for GitHub-flavored markdown (job summary / artifact)
 """
@@ -43,10 +46,23 @@ def resolve_gcov_stem(objdir: Path, stem: str) -> str:
 def resolve_gcov_tool(is_clang: bool) -> list[str]:
     """Pick llvm-cov gcov when available; otherwise plain gcov.
 
-    Prefer unversioned llvm-cov (clang-builder exposes it on PATH). Else pick
-    the highest llvm-cov-N found on PATH (18…N) so newer toolchains are not
-    missed. Fall back to host gcov for non-Clang / missing-llvm environments.
+    Prefer LLVM_COV from the environment when set (absolute path or bare name
+    from configure / config.mk — needed on Apple Clang where llvm-cov is often
+    only reachable via xcrun). Else prefer unversioned llvm-cov on PATH
+    (clang-builder). Else pick the highest llvm-cov-N on PATH (18…N). Fall
+    back to host gcov for non-Clang / missing-llvm environments.
     """
+    llvm_cov = os.environ.get("LLVM_COV", "").strip()
+    if llvm_cov:
+        if os.path.isabs(llvm_cov) or os.sep in llvm_cov:
+            if not (os.path.isfile(llvm_cov) and os.access(llvm_cov, os.X_OK)):
+                raise SystemExit(f"LLVM_COV={llvm_cov!r} is not an executable file")
+            return [llvm_cov, "gcov"]
+        found = shutil.which(llvm_cov)
+        if found is None:
+            raise SystemExit(f"LLVM_COV={llvm_cov!r} not found on PATH")
+        return [found, "gcov"]
+
     if is_clang:
         if shutil.which("llvm-cov"):
             return ["llvm-cov", "gcov"]
