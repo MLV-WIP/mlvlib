@@ -37,6 +37,7 @@
 // and binary size literals (KiB/MiB/GiB).
 
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -119,6 +120,8 @@ namespace mlvlib
 
     // format is required (C++20 library completeness; see configure).
     // print is optional (C++23); gate on __cpp_lib_print, not __cpp_lib_format.
+    // C++23 std::print / std::println already accept a FILE* stream (stderr).
+    // The C++20 shim matches that overload so callers can keep writing to stderr.
 #if defined(__cpp_lib_print) && __cpp_lib_print >= 202207L
     using std::print;
     using std::println;
@@ -137,6 +140,20 @@ namespace mlvlib
         std::cout << std::format(fmt, std::forward<Args>(args)...) << '\n';
     }
     // --- end Jhuighuy ---
+
+    template<typename... Args>
+    inline void print(std::FILE* stream, std::format_string<Args...> fmt, Args&&... args)
+    {
+        const std::string out = std::format(fmt, std::forward<Args>(args)...);
+        std::fwrite(out.data(), sizeof(char), out.size(), stream);
+    }
+
+    template<typename... Args>
+    inline void println(std::FILE* stream, std::format_string<Args...> fmt, Args&&... args)
+    {
+        print(stream, fmt, std::forward<Args>(args)...);
+        std::fputc('\n', stream);
+    }
 #endif
 
 
