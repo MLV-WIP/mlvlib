@@ -27,4 +27,4 @@ localMutex:test/tester.cpp
 
 # LifetimeObserverTest.SelfAssignment: alias = obj1 intentionally exercises
 # operator='s this == &other early return (alias and obj1 are the same object).
-selfAssignment:test/tester.cpp:950
+selfAssignment:test/tester.cpp
