@@ -122,18 +122,24 @@ namespace mlvlib
 
     // format is required (C++20 library completeness; see configure).
     // print is optional (C++23); gate on __cpp_lib_print, not __cpp_lib_format.
-    // C++23 std::print / std::println already accept a FILE* stream (stderr)
-    // and throw std::system_error on write failure. The C++20 shims match both.
+    // C++23 std::print / std::println write to stdout or a FILE* stream
+    // (stderr) and throw std::system_error on write failure. The C++20 shims
+    // match that: they fwrite to stdout / FILE*, never consult std::cout, and
+    // emit a println newline in the same write as the payload.
 #if defined(__cpp_lib_print) && __cpp_lib_print >= 202207L
     using std::print;
     using std::println;
 #else
     namespace detail
     {
-        inline void throw_print_write_failure()
+        inline void write_print(std::FILE* stream, const std::string& out)
         {
-            const int err = (errno != 0) ? errno : EIO;
-            throw std::system_error(err, std::generic_category());
+            errno = 0;
+            if (std::fwrite(out.data(), sizeof(char), out.size(), stream) != out.size())
+            {
+                const int err = (errno != 0) ? errno : EIO;
+                throw std::system_error(err, std::generic_category());
+            }
         }
     }
 
@@ -142,42 +148,30 @@ namespace mlvlib
     template<typename... Args>
     inline void print(std::format_string<Args...> fmt, Args&&... args)
     {
-        std::cout << std::format(fmt, std::forward<Args>(args)...);
-        if (!std::cout)
-        {
-            detail::throw_print_write_failure();
-        }
+        detail::write_print(stdout, std::format(fmt, std::forward<Args>(args)...));
     }
 
     template<typename... Args>
     inline void println(std::format_string<Args...> fmt, Args&&... args)
     {
-        std::cout << std::format(fmt, std::forward<Args>(args)...) << '\n';
-        if (!std::cout)
-        {
-            detail::throw_print_write_failure();
-        }
+        std::string out = std::format(fmt, std::forward<Args>(args)...);
+        out.push_back('\n');
+        detail::write_print(stdout, out);
     }
     // --- end Jhuighuy ---
 
     template<typename... Args>
     inline void print(std::FILE* stream, std::format_string<Args...> fmt, Args&&... args)
     {
-        const std::string out = std::format(fmt, std::forward<Args>(args)...);
-        if (std::fwrite(out.data(), sizeof(char), out.size(), stream) != out.size())
-        {
-            detail::throw_print_write_failure();
-        }
+        detail::write_print(stream, std::format(fmt, std::forward<Args>(args)...));
     }
 
     template<typename... Args>
     inline void println(std::FILE* stream, std::format_string<Args...> fmt, Args&&... args)
     {
-        print(stream, fmt, std::forward<Args>(args)...);
-        if (std::fputc('\n', stream) == EOF)
-        {
-            detail::throw_print_write_failure();
-        }
+        std::string out = std::format(fmt, std::forward<Args>(args)...);
+        out.push_back('\n');
+        detail::write_print(stream, out);
     }
 #endif
 
