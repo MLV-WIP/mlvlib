@@ -36,11 +36,13 @@
 // General helpers: debug flags, print/println shims, runtime_assert,
 // and binary size literals (KiB/MiB/GiB).
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <version>
 #include <format>
@@ -120,24 +122,41 @@ namespace mlvlib
 
     // format is required (C++20 library completeness; see configure).
     // print is optional (C++23); gate on __cpp_lib_print, not __cpp_lib_format.
-    // C++23 std::print / std::println already accept a FILE* stream (stderr).
-    // The C++20 shim matches that overload so callers can keep writing to stderr.
+    // C++23 std::print / std::println already accept a FILE* stream (stderr)
+    // and throw std::system_error on write failure. The C++20 shims match both.
 #if defined(__cpp_lib_print) && __cpp_lib_print >= 202207L
     using std::print;
     using std::println;
 #else
+    namespace detail
+    {
+        inline void throw_print_write_failure()
+        {
+            const int err = (errno != 0) ? errno : EIO;
+            throw std::system_error(err, std::generic_category());
+        }
+    }
+
     // Adapted from GitHub Jhuighuy /TitSolver/source/tit/core/io_utils.hpp (MIT)
     // --- start Jhuighuy ---
     template<typename... Args>
     inline void print(std::format_string<Args...> fmt, Args&&... args)
     {
         std::cout << std::format(fmt, std::forward<Args>(args)...);
+        if (!std::cout)
+        {
+            detail::throw_print_write_failure();
+        }
     }
 
     template<typename... Args>
     inline void println(std::format_string<Args...> fmt, Args&&... args)
     {
         std::cout << std::format(fmt, std::forward<Args>(args)...) << '\n';
+        if (!std::cout)
+        {
+            detail::throw_print_write_failure();
+        }
     }
     // --- end Jhuighuy ---
 
@@ -145,14 +164,20 @@ namespace mlvlib
     inline void print(std::FILE* stream, std::format_string<Args...> fmt, Args&&... args)
     {
         const std::string out = std::format(fmt, std::forward<Args>(args)...);
-        std::fwrite(out.data(), sizeof(char), out.size(), stream);
+        if (std::fwrite(out.data(), sizeof(char), out.size(), stream) != out.size())
+        {
+            detail::throw_print_write_failure();
+        }
     }
 
     template<typename... Args>
     inline void println(std::FILE* stream, std::format_string<Args...> fmt, Args&&... args)
     {
         print(stream, fmt, std::forward<Args>(args)...);
-        std::fputc('\n', stream);
+        if (std::fputc('\n', stream) == EOF)
+        {
+            detail::throw_print_write_failure();
+        }
     }
 #endif
 
