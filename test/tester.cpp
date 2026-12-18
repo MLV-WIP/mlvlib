@@ -6,14 +6,21 @@
  */
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
+#include <iostream>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <vector>
+#include <unistd.h>
 #include <gtest/gtest.h>
 
 #include "mlvlib/helper.hpp"
@@ -635,6 +642,200 @@ TEST(HelperTest, CacheLineAlignedLockPrimitiveSpacing)
     EXPECT_TRUE(locks[1]->try_lock());
     locks[1]->unlock();
     locks[0]->unlock();
+}
+
+
+namespace
+{
+
+std::string read_all(std::FILE* file)
+{
+    EXPECT_EQ(std::fflush(file), 0);
+    std::rewind(file);
+    std::string out;
+    char buf[128];
+    while (true)
+    {
+        const std::size_t n = std::fread(buf, 1, sizeof(buf), file);
+        out.append(buf, n);
+        if (n < sizeof(buf))
+        {
+            break;
+        }
+    }
+    EXPECT_FALSE(std::ferror(file));
+    return out;
+}
+
+class StdoutRedirect
+{
+public:
+    StdoutRedirect()
+        : file_(std::tmpfile())
+    {
+        EXPECT_NE(file_, nullptr);
+        saved_fd_ = ::dup(STDOUT_FILENO);
+        EXPECT_GE(saved_fd_, 0);
+        std::fflush(stdout);
+        EXPECT_GE(::dup2(::fileno(file_), STDOUT_FILENO), 0);
+    }
+
+    ~StdoutRedirect()
+    {
+        std::fflush(stdout);
+        if (saved_fd_ >= 0)
+        {
+            ::dup2(saved_fd_, STDOUT_FILENO);
+            ::close(saved_fd_);
+        }
+        if (file_ != nullptr)
+        {
+            std::fclose(file_);
+        }
+    }
+
+    StdoutRedirect(const StdoutRedirect&) = delete;
+    StdoutRedirect& operator=(const StdoutRedirect&) = delete;
+
+    std::string contents()
+    {
+        std::fflush(stdout);
+        return read_all(file_);
+    }
+
+private:
+    std::FILE* file_ = nullptr;
+    int saved_fd_ = -1;
+};
+
+class ReadonlyTempFile
+{
+public:
+    ReadonlyTempFile()
+    {
+        char path[] = "/tmp/mlvlib-print-ro-XXXXXX";
+        const int fd = ::mkstemp(path);
+        EXPECT_GE(fd, 0);
+        if (fd >= 0)
+        {
+            const char seed[] = "seed";
+            EXPECT_EQ(::write(fd, seed, sizeof(seed) - 1),
+                      static_cast<ssize_t>(sizeof(seed) - 1));
+            ::close(fd);
+            file_ = std::fopen(path, "r");
+            ::unlink(path);
+        }
+        EXPECT_NE(file_, nullptr);
+        if (file_ != nullptr)
+        {
+            EXPECT_EQ(std::setvbuf(file_, nullptr, _IONBF, 0), 0);
+        }
+    }
+
+    ~ReadonlyTempFile()
+    {
+        if (file_ != nullptr)
+        {
+            std::fclose(file_);
+        }
+    }
+
+    ReadonlyTempFile(const ReadonlyTempFile&) = delete;
+    ReadonlyTempFile& operator=(const ReadonlyTempFile&) = delete;
+
+    std::FILE* get() const noexcept { return file_; }
+
+private:
+    std::FILE* file_ = nullptr;
+};
+
+} // namespace
+
+
+TEST(HelperTest, FilePrintFormatsPayload)
+{
+    std::FILE* file = std::tmpfile();
+    ASSERT_NE(file, nullptr);
+
+    print(file, "hello {}", 42);
+
+    EXPECT_EQ(read_all(file), "hello 42");
+    std::fclose(file);
+}
+
+
+TEST(HelperTest, FilePrintlnWritesExactlyOneNewline)
+{
+    std::FILE* file = std::tmpfile();
+    ASSERT_NE(file, nullptr);
+
+    println(file, "hello {}", 42);
+    println(file, "");
+
+    EXPECT_EQ(read_all(file), "hello 42\n\n");
+    std::fclose(file);
+}
+
+
+TEST(HelperTest, StdoutPrintAndPrintlnMatchFormattedBytes)
+{
+    StdoutRedirect redirected;
+
+    print("hello {}", 42);
+    println(" world");
+    println("");
+
+    EXPECT_EQ(redirected.contents(), "hello 42 world\n\n");
+}
+
+
+TEST(HelperTest, StdoutPrintSucceedsWhenCoutAlreadyFailed)
+{
+    StdoutRedirect redirected;
+    std::cout.setstate(std::ios::failbit);
+
+    EXPECT_NO_THROW(print("cout-ignored {}", 7));
+    const bool cout_still_failed = !std::cout;
+    std::cout.clear();
+
+    EXPECT_TRUE(cout_still_failed);
+    EXPECT_EQ(redirected.contents(), "cout-ignored 7");
+}
+
+
+TEST(HelperTest, FailedUnbufferedWriteThrowsSystemError)
+{
+    ReadonlyTempFile readonly;
+
+    try
+    {
+        println(readonly.get(), "nope {}", 1);
+        FAIL() << "expected std::system_error from a failed unbuffered write";
+    }
+    catch (const std::system_error& err)
+    {
+        EXPECT_EQ(err.code().category(), std::generic_category());
+        EXPECT_NE(err.code().value(), 0);
+    }
+}
+
+
+TEST(HelperTest, FailedWriteDoesNotReportStaleErrno)
+{
+    ReadonlyTempFile readonly;
+    errno = EINVAL;
+
+    try
+    {
+        print(readonly.get(), "nope");
+        FAIL() << "expected std::system_error from a failed unbuffered write";
+    }
+    catch (const std::system_error& err)
+    {
+        EXPECT_EQ(err.code().category(), std::generic_category());
+        EXPECT_NE(err.code().value(), EINVAL);
+        EXPECT_NE(err.code().value(), 0);
+    }
 }
 
 

@@ -36,10 +36,13 @@
 // General helpers: debug flags, print/println shims, runtime_assert,
 // and binary size literals (KiB/MiB/GiB).
 
+#include <cerrno>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <version>
 #include <format>
@@ -119,24 +122,57 @@ namespace mlvlib
 
     // format is required (C++20 library completeness; see configure).
     // print is optional (C++23); gate on __cpp_lib_print, not __cpp_lib_format.
+    // C++23 std::print / std::println write to stdout or a FILE* stream
+    // (stderr) and throw std::system_error on write failure. The C++20 shims
+    // match that: they fwrite to stdout / FILE*, never consult std::cout, and
+    // emit a println newline in the same write as the payload.
 #if defined(__cpp_lib_print) && __cpp_lib_print >= 202207L
     using std::print;
     using std::println;
 #else
+    namespace detail
+    {
+        inline void write_print(std::FILE* stream, const std::string& out)
+        {
+            errno = 0;
+            if (std::fwrite(out.data(), sizeof(char), out.size(), stream) != out.size())
+            {
+                const int err = (errno != 0) ? errno : EIO;
+                throw std::system_error(err, std::generic_category());
+            }
+        }
+    }
+
     // Adapted from GitHub Jhuighuy /TitSolver/source/tit/core/io_utils.hpp (MIT)
     // --- start Jhuighuy ---
     template<typename... Args>
     inline void print(std::format_string<Args...> fmt, Args&&... args)
     {
-        std::cout << std::format(fmt, std::forward<Args>(args)...);
+        detail::write_print(stdout, std::format(fmt, std::forward<Args>(args)...));
     }
 
     template<typename... Args>
     inline void println(std::format_string<Args...> fmt, Args&&... args)
     {
-        std::cout << std::format(fmt, std::forward<Args>(args)...) << '\n';
+        std::string out = std::format(fmt, std::forward<Args>(args)...);
+        out.push_back('\n');
+        detail::write_print(stdout, out);
     }
     // --- end Jhuighuy ---
+
+    template<typename... Args>
+    inline void print(std::FILE* stream, std::format_string<Args...> fmt, Args&&... args)
+    {
+        detail::write_print(stream, std::format(fmt, std::forward<Args>(args)...));
+    }
+
+    template<typename... Args>
+    inline void println(std::FILE* stream, std::format_string<Args...> fmt, Args&&... args)
+    {
+        std::string out = std::format(fmt, std::forward<Args>(args)...);
+        out.push_back('\n');
+        detail::write_print(stream, out);
+    }
 #endif
 
 
